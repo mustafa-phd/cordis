@@ -54,12 +54,10 @@ mod native_tls_info {
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
-  use cordis_http::{HttpConfig, NtexTransportConfig, ProxyConfig, TlsVersion, pq_crypto_provider};
+  use cordis_http::{HttpConfig, NtexTransportConfig, TlsVersion, pq_crypto_provider};
   use rustls::ServerConfig;
 
-  use crate::common::tls_pki::{
-    TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, build_default_tls_server_config, pem_certs, pem_key, spawn_tls_keep_alive_server, spawn_tls_raw_server, test_tls_config,
-  };
+  use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, build_default_tls_server_config, pem_certs, pem_key, spawn_tls_raw_server, test_tls_config};
   use crate::common::*;
 
   fn build_chain_tls_server_config(versions: &'static [&'static rustls::SupportedProtocolVersion], include_ca: bool) -> Arc<ServerConfig> {
@@ -157,32 +155,6 @@ mod native_tls_info {
     let r3 = http.get(&url).tls(test_tls_config().with_tls_info(false)).send().await.unwrap();
     assert!(r3.tls_info().is_none(), "pool must isolate tls_info(false) from tls_info(true)");
     assert_eq!(r3.text().await.unwrap(), "ka-ok");
-  }
-
-  #[tokio::test]
-  async fn connect_proxy_and_socks5_proxy_capture_target_tls_info() {
-    let _guard = tls_cache_read_guard().await;
-    let leaf_der = pem_certs(TEST_SERVER_CERT_PEM)[0].as_ref().to_vec();
-    let target_srv = spawn_tls_keep_alive_server("proxied-tls").await;
-    let target_url = format!("https://127.0.0.1:{}/proxied", target_srv.addr().port());
-
-    // HTTP CONNECT proxy
-    let (connect_proxy, _connect_targets) = spawn_connect_proxy(None).await;
-    let (_ctx_c, http_c) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)).proxy(ProxyConfig::https(format!("http://127.0.0.1:{}", connect_proxy.addr().port()))));
-    let resp_c = http_c.get(&target_url).send().await.unwrap();
-    let info_c = resp_c.tls_info().expect("CONNECT proxy target TlsInfo");
-    assert_eq!(info_c.peer_certificate(), Some(leaf_der.as_slice()));
-    assert_eq!(info_c.version(), Some(TlsVersion::Tls13));
-    assert_eq!(resp_c.text().await.unwrap(), "proxied-tls");
-
-    // SOCKS5 proxy
-    let socks_proxy = spawn_minimal_socks5_relay().await;
-    let (_ctx_s, http_s) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)).proxy(ProxyConfig::all(format!("socks5://127.0.0.1:{}", socks_proxy.addr().port()))));
-    let resp_s = http_s.get(&target_url).send().await.unwrap();
-    let info_s = resp_s.tls_info().expect("SOCKS5 proxy target TlsInfo");
-    assert_eq!(info_s.peer_certificate(), Some(leaf_der.as_slice()));
-    assert_eq!(info_s.version(), Some(TlsVersion::Tls13));
-    assert_eq!(resp_s.text().await.unwrap(), "proxied-tls");
   }
 
   #[tokio::test]

@@ -1329,8 +1329,7 @@ async fn tls_delta_cache_and_interceptor_swap() {
 
 #[cfg(not(target_arch = "wasm32"))]
 http_test!(invalid_per_request_overrides_match_full_validation_errors_exactly, {
-  let base_cfg =
-    HttpConfig::new().base_url("http://127.0.0.1:9").header("x-base", "ok").retry(RetryConfig::new().max_retries(1).delay(10).max_delay(100)).proxy(ProxyConfig::http("http://127.0.0.1:8080"));
+  let base_cfg = HttpConfig::new().base_url("http://127.0.0.1:9").header("x-base", "ok").retry(RetryConfig::new().max_retries(1).delay(10).max_delay(100));
   let (ctx, http) = http_client(base_cfg.clone());
   for ov in [
     HttpConfig::new().base_url("ftp://example.com"),
@@ -1341,7 +1340,6 @@ http_test!(invalid_per_request_overrides_match_full_validation_errors_exactly, {
     HttpConfig::new().retry(RetryConfig::new().delay(500).max_delay(100)),
     HttpConfig::new().retry(RetryConfig::new().delay(500)),
     HttpConfig::new().retry(RetryConfig::new().max_delay(5)),
-    HttpConfig::new().proxy(ProxyConfig::http("ftp://127.0.0.1:21")),
     HttpConfig::new().tls(HttpTlsConfig::new().with_client_identity(ClientIdentity::from_pem(Vec::new(), b"key".to_vec()))),
     HttpConfig::new().tls(HttpTlsConfig::new().with_custom_ca_pem(b"not-a-cert".to_vec())),
   ] {
@@ -1373,13 +1371,6 @@ http_test!(inherited_headers_proxy_retry_and_intercepts_preserved_under_override
     ok_text(s.into_bytes())
   })
   .await;
-  let proxy_hits = Arc::new(AtomicUsize::new(0));
-  let p_srv = Arc::clone(&proxy_hits);
-  let proxy = spawn_http_sync(move |req| {
-    p_srv.fetch_add(1, Ordering::SeqCst);
-    ok_text(format!("proxied={}|base={}|req={}", req.path, req.header("x-base").unwrap_or(""), req.header("x-req").unwrap_or("")).into_bytes())
-  })
-  .await;
   let (ctx, root) = http_client(
     HttpConfig::new()
       .base_url(origin.url())
@@ -1390,9 +1381,6 @@ http_test!(inherited_headers_proxy_retry_and_intercepts_preserved_under_override
   );
   let b1 = req_text(&root, "/flaky", req().header("x-override", "req-val").omit_header("x-omit").header("x-req", "trace-1").timeout(5_000)).await;
   assert_eq!((attempts.swap(0, Ordering::SeqCst), b1.as_str()), (2, "path=/flaky|base=from-base|override=req-val|omitted=|req=trace-1|intercept="));
-  let pbody = req_text(&root.extend(HttpConfig::new().proxy(ProxyConfig::http(proxy.url()))), "http://example.invalid/via-proxy", req().header("x-req", "proxy-trace").timeout(5_000)).await;
-  assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
-  assert!(pbody.contains("proxied=http://example.invalid/via-proxy") && pbody.contains("base=from-base") && pbody.contains("req=proxy-trace"));
   let ic_ctx = ctx.extend().intercept::<Http>(HttpConfig::new().header("x-intercept", "from-ctx"));
   assert_eq!(
     req_text(&root.for_context(&ic_ctx), "/ctx-check", req().header("x-req", "trace-2")).await,
@@ -1585,7 +1573,6 @@ async fn borrowed_config_view_delta_headers_and_validation() {
   assert_err_code_msg(&http.request("/x", req().base_url("ftp://bad.example")).await.unwrap_err(), HttpErrorCode::ConfigError, "base_url");
   assert_err_code_msg(&http.get("/x").header("bad header", "v").send().await.unwrap_err(), HttpErrorCode::ConfigError, "headers.bad header");
   assert_err_code_msg(&http.get("/x").retry(RetryConfig::new().delay(1_000).max_delay(100)).send().await.unwrap_err(), HttpErrorCode::ConfigError, "retry.max_delay");
-  assert_err_code_msg(&http.get("/x").proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("10.0.0.0/33")).send().await.unwrap_err(), HttpErrorCode::ConfigError, "proxy.no_proxy");
   let seen = Arc::new(Mutex::new(None));
   let s_cb = Arc::clone(&seen);
   let _disp = ctx
@@ -1823,7 +1810,6 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
   );
   validate_http_config(&HttpConfig::new().retry(rf.clone())).unwrap();
   assert_eq!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().backoff_factor(0.5))).unwrap_err().path, "retry.backoff_factor");
-  let proxy = ProxyConfig::http("http://127.0.0.1:8080");
   let cfg_f = HttpConfig::new()
     .base_url("http://example.test/api")
     .header("x-one", "1")
@@ -1847,8 +1833,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
     .allow_loopback(true)
     .https_only(true)
     .auto_decompress(false)
-    .max_decompression_ratio(50)
-    .proxy(proxy.clone());
+    .max_decompression_ratio(50);
   assert_eq!(
     cfg_f,
     HttpConfig {
@@ -1876,7 +1861,6 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       http2_keep_alive_interval: None,
       auto_decompress: Some(false),
       max_decompression_ratio: Some(50),
-      proxy: Some(proxy.clone()),
       tls: None,
       unix_socket: None,
       resolve_overrides: Default::default(),
@@ -1887,8 +1871,6 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       capture_timing: None,
       allow_data_urls: None,
       file_root: None,
-      cache: None,
-      cache_store: None,
       dns_resolver: None,
       on_informational: None,
       expect_continue: None,
@@ -1931,15 +1913,6 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
   drop(http.get(drip.url_for("/drip")).timeout(5_000).send().await.unwrap());
   timed(body_closed.notified(), "drop close").await;
   ctx.fiber().dispose().await.unwrap();
-
-  #[cfg(feature = "tls")]
-  for &raw_resp in &[b"HTTP/2.0 200 OK\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\nX-Bare: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n", b"HTTP/1.1 99 OK\r\n\r\n"] {
-    let proxy = spawn_raw_once_server(raw_resp.to_vec()).await;
-    let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(proxy.url())));
-    assert_err_code(&http.get("https://example.invalid:443/test").send().await.unwrap_err(), HttpErrorCode::ProtocolError);
-    assert_eq!(proxy.accepted_conns(), 1);
-    ctx.fiber().dispose().await.unwrap();
-  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2199,15 +2172,6 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
   use cordis_spec::{ConfigObject, ConfigValue};
   let schema = cordis_http::config_schema();
   assert!(schema.validate(&ConfigValue::Object(ConfigObject::new())).is_ok());
-  let mut proxy = ConfigObject::new();
-  for (k, v) in [
-    ("http_proxy", ConfigValue::String("http://127.0.0.1:8080".into())),
-    ("https_proxy", ConfigValue::String("http://127.0.0.1:8443".into())),
-    ("all_proxy", ConfigValue::Null),
-    ("no_proxy", ConfigValue::String("localhost,.internal".into())),
-  ] {
-    proxy.insert(k, v);
-  }
   let mut set_v = ConfigObject::new();
   set_v.insert("Set", ConfigValue::String("ok".into()));
   let mut headers = ConfigObject::new();
@@ -2219,7 +2183,6 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     ]),
   );
   let mut pop = ConfigObject::new();
-  pop.insert("proxy", ConfigValue::Object(proxy));
   pop.insert("headers", ConfigValue::Object(headers));
   pop.insert("max_decompression_ratio", ConfigValue::Int(0));
   pop.insert("https_only", ConfigValue::Bool(true));
@@ -2241,7 +2204,6 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     assert!(schema.validate(&json_to_cv(&dj)).is_ok());
     let _: HttpConfig = serde_json::from_value(dj).unwrap();
     let full = HttpConfig {
-      proxy: Some(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("localhost,127.0.0.1")),
       headers: HeaderPatch::new().set("x-app", "cordis").omit("x-drop"),
       pool_idle_timeout: Some(45_000),
       pool_max_idle_per_host: Some(6),
@@ -2252,11 +2214,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     let fj = serde_json::to_value(&full).unwrap();
     assert!(schema.validate(&json_to_cv(&fj)).is_ok());
     let rt: HttpConfig = serde_json::from_value(fj).unwrap();
-    let rp = rt.proxy.unwrap();
-    assert_eq!(
-      (rp.http_proxy.as_deref(), rp.no_proxy.as_deref(), rt.pool_idle_timeout, rt.pool_max_idle_per_host, rt.max_decompression_ratio, rt.https_only),
-      (Some("http://127.0.0.1:8080"), Some("localhost,127.0.0.1"), Some(45_000), Some(6), Some(0), Some(true))
-    );
+    assert_eq!((rt.pool_idle_timeout, rt.pool_max_idle_per_host, rt.max_decompression_ratio, rt.https_only), (Some(45_000), Some(6), Some(0), Some(true)));
     let pc_rt: HttpConfig = from_postcard_bytes(&to_postcard_bytes(&full).unwrap()).unwrap();
     assert_eq!(pc_rt, full);
   }

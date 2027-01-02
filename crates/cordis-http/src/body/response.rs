@@ -8,7 +8,6 @@ use serde::de::DeserializeOwned;
 use std::{
   borrow::Cow,
   fmt,
-  future::Future,
   net::SocketAddr,
   sync::{
     Arc, Mutex,
@@ -73,41 +72,6 @@ struct ResponseBodyInner {
 struct ResponseBodyState {
   inner: Mutex<ResponseBodyInner>,
   cancelled: AtomicBool,
-}
-
-pub(crate) enum CacheCaptureResult {
-  Immediate(Bytes),
-  Streaming,
-  Skipped,
-}
-
-fn tee_stream_for_cache<F, Fut>(inner: BoxByteStream, limit: usize, on_complete: F) -> BoxByteStream
-where
-  F: FnOnce(Bytes) -> Fut + Send + 'static,
-  Fut: Future<Output = ()> + Send + 'static,
-{
-  Box::pin(stream::unfold(Some((inner, Some((BytesMut::new(), on_complete)))), move |st| async move {
-    let (mut s, mut cap) = st?;
-    match s.next().await {
-      Some(Ok(chunk)) => {
-        if let Some((buf, _)) = &mut cap {
-          if buf.len().saturating_add(chunk.len()) <= limit {
-            buf.extend_from_slice(&chunk);
-          } else {
-            cap = None;
-          }
-        }
-        Some((Ok(chunk), Some((s, cap))))
-      }
-      Some(Err(e)) => Some((Err(e), None)),
-      None => {
-        if let Some((buf, commit)) = cap {
-          commit(buf.freeze()).await;
-        }
-        None
-      }
-    }
-  }))
 }
 
 #[derive(Clone)]
@@ -277,42 +241,6 @@ impl ResponseBody {
       other => {
         g.slot = other;
         None
-      }
-    }
-  }
-
-  /// Captures a buffered/empty body immediately, or installs an in-place tee stream that yields
-  /// chunks immediately to the consumer and commits to the cache at EOF if within `limit`.
-  /// Preserves all `ResponseBody` metadata (`declared_len`, `max_body_bytes`, `max_body_is_default`, `trailers`).
-  pub(crate) fn capture_for_cache<F, Fut>(&self, limit: usize, make_commit: impl FnOnce() -> F) -> CacheCaptureResult
-  where
-    F: FnOnce(Bytes) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-  {
-    if self.is_cancelled() || self.declared_len.is_some_and(|d| d > limit as u64) {
-      return CacheCaptureResult::Skipped;
-    }
-    let Ok(mut g) = self.state.inner.lock() else {
-      return CacheCaptureResult::Skipped;
-    };
-    match g.slot.take() {
-      None => CacheCaptureResult::Skipped,
-      Some(BodyInner::Empty) => {
-        g.slot = Some(BodyInner::Empty);
-        CacheCaptureResult::Immediate(Bytes::new())
-      }
-      Some(BodyInner::Buffered(b)) => {
-        let res = if b.len() <= limit && self.max_body_bytes.is_none_or(|m| b.len() <= m) { CacheCaptureResult::Immediate(b.clone()) } else { CacheCaptureResult::Skipped };
-        g.slot = Some(BodyInner::Buffered(b));
-        res
-      }
-      Some(BodyInner::Stream(s)) => {
-        g.slot = Some(BodyInner::Stream(tee_stream_for_cache(s, limit, make_commit())));
-        CacheCaptureResult::Streaming
-      }
-      Some(BodyInner::ReadyStream(s)) => {
-        g.slot = Some(BodyInner::ReadyStream(tee_stream_for_cache(s, limit, make_commit())));
-        CacheCaptureResult::Streaming
       }
     }
   }

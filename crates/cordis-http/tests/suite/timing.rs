@@ -544,40 +544,4 @@ mod native_timing {
     assert!(done_t.total >= head_t.total, "completed total ({:?}) must be >= head total ({:?})", done_t.total, head_t.total);
     assert!(done_t.total >= head_t.ttfb, "completed total ({:?}) must be >= head ttfb ({:?})", done_t.total, head_t.ttfb);
   }
-
-  #[tokio::test]
-  async fn cache_hit_populates_http_timing_when_capture_timing_enabled() {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_srv = Arc::clone(&hits);
-    let srv = spawn_raw_server(move |mut stream| {
-      let hits_srv = Arc::clone(&hits_srv);
-      async move {
-        let _req = read_http_head(&mut stream, &mut Vec::new()).await;
-        hits_srv.fetch_add(1, Ordering::Relaxed);
-        let resp = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncacheable";
-        let _ = stream.write_all(resp.as_bytes()).await;
-        let _ = stream.flush().await;
-      }
-    })
-    .await;
-
-    let url = format!("http://127.0.0.1:{}/cached-timed", srv.addr().port());
-    let (_ctx, http) = single_worker_http(HttpConfig::default().cache(cordis_http::CacheConfig::default()).capture_timing(true));
-
-    let r1 = http.get(&url).send().await.unwrap();
-    let t1 = *r1.timing().expect("origin timing");
-    assert!(t1.tcp_connect.is_some());
-    assert_eq!(r1.text().await.unwrap(), "cacheable");
-
-    let r2 = http.get(&url).send().await.unwrap();
-    assert!(r2.headers.get("age").is_some(), "expected Age header on cache hit");
-    let t2 = *r2.timing().expect("cache hit must populate HttpTiming when capture_timing is enabled");
-    assert!(t2.dns_lookup.is_none());
-    assert!(t2.tcp_connect.is_none());
-    assert!(t2.tls_handshake.is_none());
-    assert!(t2.is_reused_connection());
-    assert_timing_monotonic(&t2);
-    assert_eq!(r2.text().await.unwrap(), "cacheable");
-    assert_eq!(hits.load(Ordering::Relaxed), 1, "second request must be served from HTTP cache");
-  }
 }

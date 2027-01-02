@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::Context;
-use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX};
+use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -62,10 +62,6 @@ pub(crate) fn single_worker_http(cfg: HttpConfig) -> (Context, Http) {
   http_with_transport(cfg, Arc::new(single_worker_transport()))
 }
 
-pub(crate) fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
-  single_worker_http(HttpConfig::default().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))))
-}
-
 pub(crate) fn req() -> RequestConfig {
   RequestConfig::new()
 }
@@ -84,10 +80,6 @@ pub(crate) async fn req_bytes(http: &Http, url: &str, cfg: RequestConfig) -> byt
 
 pub(crate) async fn fetch_text(transport: &NtexHttpTransport, url: Url, init: FetchInit) -> String {
   transport.fetch(url, init).await.unwrap().text().await.unwrap()
-}
-
-pub(crate) fn http_chunked_response(chunks: &[&[u8]]) -> Vec<u8> {
-  encode_chunked_wire("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", chunks)
 }
 
 #[cfg(feature = "compression")]
@@ -157,16 +149,8 @@ pub(crate) fn http_ok_response(body: &[u8], keep_alive: bool) -> Vec<u8> {
   http_status_response(200, body, keep_alive)
 }
 
-pub(crate) fn http_ok_plain(body: &[u8]) -> Vec<u8> {
-  http_raw_response(200, &[("Content-Length", &body.len().to_string())], body)
-}
-
 pub(crate) async fn write_http_ok(sock: &mut TcpStream, body: &[u8], keep_alive: bool) -> io::Result<()> {
   sock.write_all(&http_ok_response(body, keep_alive)).await
-}
-
-pub(crate) async fn write_http_ok_plain(sock: &mut TcpStream, body: &[u8]) -> io::Result<()> {
-  sock.write_all(&http_ok_plain(body)).await
 }
 
 pub(crate) fn request_path(head: &str) -> &str {
@@ -257,129 +241,6 @@ fn encode_chunked_wire(head: &str, chunks: &[&[u8]]) -> Vec<u8> {
 
 #[cfg(feature = "json")]
 crate::common_cfg_val::define_json_helpers!();
-
-pub(crate) struct ForwardProxy {
-  pub server: TestServer,
-  pub hits: Arc<AtomicUsize>,
-  pub req_lines: Arc<std::sync::Mutex<Vec<String>>>,
-  pub auths: Arc<std::sync::Mutex<Vec<Option<String>>>>,
-}
-
-pub(crate) async fn spawn_forward_proxy(keep_alive: bool) -> ForwardProxy {
-  let (hits, req_lines, auths) = (Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new())));
-  let (hits_s, lines_s, auths_s) = (Arc::clone(&hits), Arc::clone(&req_lines), Arc::clone(&auths));
-  let server = spawn_raw_server(move |mut sock| {
-    let (hits, lines, auths) = (Arc::clone(&hits_s), Arc::clone(&lines_s), Arc::clone(&auths_s));
-    async move {
-      let mut leftover = Vec::new();
-      while let Some((req_line, headers, body)) = read_http_request(&mut sock, &mut leftover).await {
-        hits.fetch_add(1, Ordering::SeqCst);
-        lines.lock().unwrap().push(req_line.clone());
-        auths.lock().unwrap().push(headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.clone()));
-        let mut parts = req_line.split_whitespace();
-        let (method, target) = (parts.next().unwrap_or("GET"), parts.next().unwrap_or("/"));
-        let Ok(url) = Url::parse(target) else {
-          let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-          return;
-        };
-        let addr = format!("{}:{}", url.host_str().unwrap(), url.port_or_known_default().unwrap());
-        let mut upstream = TcpStream::connect(&addr).await.expect("proxy connect upstream");
-        let pq = url.query().map_or_else(|| url.path().to_owned(), |q| format!("{}?{q}", url.path()));
-        let cl = if body.is_empty() { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
-        upstream.write_all(format!("{method} {pq} HTTP/1.1\r\nHost: {addr}\r\n{cl}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
-        if !body.is_empty() {
-          upstream.write_all(&body).await.unwrap();
-        }
-        let mut raw = Vec::new();
-        upstream.read_to_end(&mut raw).await.unwrap();
-        if keep_alive {
-          let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
-          if write_http_ok(&mut sock, &raw[body_start..], true).await.is_err() {
-            break;
-          }
-        } else {
-          let _ = sock.write_all(&raw).await;
-          break;
-        }
-      }
-    }
-  })
-  .await;
-  ForwardProxy { server, hits, req_lines, auths }
-}
-
-#[cfg(feature = "tls")]
-pub(crate) async fn spawn_connect_proxy(expected_auth: Option<String>) -> (TestServer, Arc<std::sync::Mutex<Vec<String>>>) {
-  let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-  let seen_s = Arc::clone(&seen);
-  let server = spawn_raw_server(move |mut sock| {
-    let (exp_auth, seen) = (expected_auth.clone(), Arc::clone(&seen_s));
-    async move {
-      let mut leftover = Vec::new();
-      let Some((req_line, headers, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
-      let mut parts = req_line.split_whitespace();
-      let (method, authority) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-      if method != "CONNECT" {
-        let _ = sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
-        return;
-      }
-      if exp_auth.as_deref().is_some_and(|exp| headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str()) != Some(exp)) {
-        let _ = sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
-        return;
-      }
-      let Ok(mut upstream) = TcpStream::connect(authority).await else {
-        let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
-        return;
-      };
-      seen.lock().unwrap().push(req_line);
-      let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
-      let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
-    }
-  })
-  .await;
-  (server, seen)
-}
-
-pub(crate) async fn spawn_minimal_socks5_relay() -> TestServer {
-  spawn_raw_server(|mut client| async move {
-    let mut hdr = [0u8; 2];
-    if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
-      return;
-    }
-    let mut methods = vec![0u8; usize::from(hdr[1])];
-    if client.read_exact(&mut methods).await.is_err() || client.write_all(&[0x05, 0x00]).await.is_err() {
-      return;
-    }
-    let mut req = [0u8; 4];
-    if client.read_exact(&mut req).await.is_err() || req[0] != 0x05 || req[1] != 0x01 {
-      return;
-    }
-    let target: SocketAddr = match req[3] {
-      0x01 => {
-        let mut b = [0u8; 6];
-        if client.read_exact(&mut b).await.is_err() {
-          return;
-        }
-        SocketAddr::from((std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]), u16::from_be_bytes([b[4], b[5]])))
-      }
-      0x04 => {
-        let mut b = [0u8; 18];
-        if client.read_exact(&mut b).await.is_err() {
-          return;
-        }
-        let ip: [u8; 16] = b[..16].try_into().unwrap();
-        SocketAddr::from((std::net::Ipv6Addr::from(ip), u16::from_be_bytes([b[16], b[17]])))
-      }
-      _ => return,
-    };
-    let Ok(mut upstream) = TcpStream::connect(target).await else { return };
-    if client.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.is_err() {
-      return;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-  })
-  .await
-}
 
 macro_rules! http_test {
   ($(#[$meta:meta])* $name:ident, $body:block) => {
@@ -899,7 +760,6 @@ pub(crate) struct KeepAliveServer {
   pub server: TestServer,
   pub total_reqs: Arc<AtomicUsize>,
   pub close_headers_seen: Arc<AtomicUsize>,
-  eof_rx: tokio::sync::watch::Receiver<usize>,
 }
 impl KeepAliveServer {
   pub(crate) fn addr(&self) -> SocketAddr {
@@ -913,30 +773,16 @@ impl KeepAliveServer {
   pub(crate) fn accepted_conns(&self) -> usize {
     self.server.accepted_conns()
   }
-
-  pub(crate) fn eof_count(&self) -> usize {
-    *self.eof_rx.borrow()
-  }
-
-  pub(crate) async fn wait_for_eof(&self, min_eofs: usize) {
-    let mut rx = self.eof_rx.clone();
-    timed(rx.wait_for(|&c| c >= min_eofs), "keep-alive server must observe EOF").await.expect("keep-alive EOF watch channel closed unexpectedly");
-  }
 }
 
 pub(crate) async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
   let (total_reqs, close_headers_seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-  let (eof_tx, eof_rx) = tokio::sync::watch::channel(0usize);
-  let (reqs_srv, close_srv, eof_srv) = (Arc::clone(&total_reqs), Arc::clone(&close_headers_seen), Arc::new(eof_tx));
+  let (reqs_srv, close_srv) = (Arc::clone(&total_reqs), Arc::clone(&close_headers_seen));
   let server = spawn_raw_server(move |mut sock| {
-    let (reqs_c, close_c, eof_c) = (Arc::clone(&reqs_srv), Arc::clone(&close_srv), Arc::clone(&eof_srv));
+    let (reqs_c, close_c) = (Arc::clone(&reqs_srv), Arc::clone(&close_srv));
     async move {
       let mut buf = [0u8; 4096];
-      loop {
-        let Ok(n @ 1..) = sock.read(&mut buf).await else {
-          eof_c.send_modify(|c| *c += 1);
-          break;
-        };
+      while let Ok(n @ 1..) = sock.read(&mut buf).await {
         reqs_c.fetch_add(1, Ordering::SeqCst);
         let req = String::from_utf8_lossy(&buf[..n]);
         let wants_close = req.lines().any(|l| l.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")));
@@ -954,7 +800,7 @@ pub(crate) async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServe
     }
   })
   .await;
-  KeepAliveServer { server, total_reqs, close_headers_seen, eof_rx }
+  KeepAliveServer { server, total_reqs, close_headers_seen }
 }
 
 #[cfg(feature = "tls")]
@@ -1379,16 +1225,6 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     })
     .await
     .unwrap()
-  }
-
-  pub(crate) fn forward_sync_http_get(req_line: &str) -> Vec<u8> {
-    use std::io::{Read, Write};
-    let url = url::Url::parse(req_line.split_whitespace().nth(1).unwrap_or("")).unwrap();
-    let mut up = std::net::TcpStream::connect((url.host_str().unwrap(), url.port_or_known_default().unwrap())).unwrap();
-    up.write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", url.path()).as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    up.read_to_end(&mut raw).unwrap();
-    raw
   }
 
   pub(crate) async fn serve_tls_tcp<F: FnOnce(&mut rustls::Stream<'_, rustls::ServerConnection, &std::net::TcpStream>, &std::net::TcpStream) + Send + 'static>(

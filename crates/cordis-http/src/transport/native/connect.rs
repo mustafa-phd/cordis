@@ -1,5 +1,5 @@
-use super::super::proxy_wire::{TlsArg, conn_err, typed_conn_err};
 use super::super::trailer_wire::{ConnectTiming, ExpectContinueGate, H2ConnectRecorder, InfoHookDispatch, PendingReqTrailers, TrailerRegistry, TrailerWireConnector, UpgradeIoSlot};
+use super::errors::{TlsArg, conn_err, typed_conn_err};
 use super::pool::TcpSocketOptions;
 use crate::AsciiStr;
 use crate::error::HttpErrorCode;

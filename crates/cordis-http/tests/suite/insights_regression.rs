@@ -1,7 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use cordis_http::{HeaderPatch, HttpHeaders, ResolvedProxy};
+use cordis_http::{HeaderPatch, HttpHeaders};
 use url::Url;
 
 #[test]
@@ -39,55 +39,6 @@ fn header_patch_preserves_duplicate_values_on_fast_and_slow_paths() {
   assert_eq!(slow_target.get_all("link"), vec!["<a>; rel=next", "<b>; rel=prev", "<c>; rel=last"]);
   assert_eq!(slow_target.get("x-only"), Some("yes"));
 }
-
-#[test]
-fn proxy_url_fast_path_matches_url_parse_strictly() {
-  let cases = [
-    // Canonical fast-path URLs
-    "http://proxy.example.com:8080", "http://proxy.example.com:8080/", "https://proxy.example.com/", "http://proxy.example.com:80", "https://user:pass@proxy.example.com:443",
-    "http://123.example.com:3128", // Backslash parser-differential attacks
-    r"http://evil.com\@proxy.example.com:8080", r"http://proxy.example.com\path", r"http://user:pass@evil.com\@proxy.example.com", // Empty host labels
-    "http://a..b:8080", "http://.example.com:8080", "http://example.com.:8080", "http://..:8080", // Leading-zero and edge ports
-    "http://proxy.example.com:08080", "http://proxy.example.com:0080", "http://proxy.example.com:0", "http://proxy.example.com:",
-    // Numeric final labels (WHATWG IPv4 parser trigger)
-    "http://a.1:8080", "http://a.0x1:8080", "http://127.0.0.1:8080", "http://0x7f000001:8080", // Punycode / IDNA
-    "http://xn--invalid---:8080", "http://xn--nxasmq6b.com:8080", // Control chars / whitespace / special chars in userinfo
-    "http://user\tname:pass@proxy.example.com:8080", "http://user\nname:pass@proxy.example.com:8080", "http://user name:pass@proxy.example.com:8080", "http://user:p@ss@proxy.example.com:8080",
-  ];
-
-  for raw in cases {
-    let actual = ResolvedProxy::from_url(raw);
-    let trimmed = raw.trim();
-    let expected_url = Url::parse(trimmed);
-    match (actual, expected_url) {
-      (Ok(rp), Ok(u)) => {
-        let exp_https = u.scheme().eq_ignore_ascii_case("https");
-        let exp_host = cordis_http::normalize_hostname(u.host_str().expect("host"));
-        let exp_port = u.port_or_known_default().unwrap_or(if exp_https { 443 } else { 80 });
-        let exp_sanitized = cordis_http::sanitize_parsed_url(&u);
-        assert_eq!(rp.is_https(), exp_https, "scheme mismatch for {raw:?}");
-        assert_eq!(rp.host(), exp_host, "host mismatch for {raw:?}");
-        assert_eq!(rp.port(), exp_port, "port mismatch for {raw:?}");
-        assert_eq!(rp.sanitized_url(), exp_sanitized, "sanitized_url mismatch for {raw:?}");
-        if raw.contains('\\') && raw.contains('@') {
-          assert_eq!(rp.host(), "evil.com", "backslash must delimit host before @ for {raw:?}");
-          if !raw.contains("user:pass@") {
-            assert!(rp.authorization().is_none(), "backslash path must not become auth for {raw:?}");
-          }
-        }
-      }
-      (Err(_), Err(_)) => {}
-      (Ok(rp), Err(e)) => panic!("fast/slow differential: from_url({raw:?}) returned Ok({rp:?}) while Url::parse returned Err({e})"),
-      (Err(e), Ok(u)) => {
-        // Only acceptable if Url::parse succeeded with non-http(s), empty host, or invalid percent-encoding in auth.
-        let valid_scheme = u.scheme().eq_ignore_ascii_case("http") || u.scheme().eq_ignore_ascii_case("https");
-        let has_host = u.host_str().is_some_and(|h| !h.is_empty());
-        assert!(!valid_scheme || !has_host || e.message().contains("encoding"), "unexpected Err({e}) for valid Url::parse({raw:?}) -> {u}");
-      }
-    }
-  }
-}
-
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn deflate_init_enforces_inline_cap_and_bomb_limits() {
@@ -553,7 +504,6 @@ async fn owned_headers_transfer_and_redirect_replay_preserve_semantics() {
 fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
   use cordis_http::{ClientIdentity, HttpConfig, HttpTlsConfig, SecretBytes, TlsVersion, from_postcard_bytes, to_postcard_bytes};
   use std::collections::HashSet;
-  use zeroize::Zeroize;
 
   let variants = vec![
     HttpTlsConfig::new(),
@@ -599,15 +549,6 @@ fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
   let decoded: HttpTlsConfig = from_postcard_bytes(&wire).unwrap();
   assert_eq!(decoded, variants[12]);
   assert_eq!(decoded.digest(), variants[12].digest());
-
-  // ResolvedProxy zeroization and overflow (>256B) credential scrubbing path.
-  let long_user = "u".repeat(160);
-  let long_pass = "p".repeat(160);
-  let mut proxy = ResolvedProxy::from_url(&format!("http://{long_user}:{long_pass}@proxy.example:8080")).unwrap();
-  assert!(proxy.authorization().is_some_and(|a| a.starts_with("Basic ")));
-  assert!(!format!("{proxy:?}").contains(&long_pass));
-  proxy.zeroize();
-  assert!(proxy.authorization().is_none());
 }
 
 #[test]
@@ -712,221 +653,6 @@ async fn consumed_stream_body_returns_non_retryable_config_error() {
   assert_eq!(native_err.method(), Some("POST"));
   assert!(native_err.url().is_some_and(|u| u.ends_with("/echo")));
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn multipart_form_buffered_streaming_redirect_and_escaping() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use bytes::Bytes;
-  use cordis_http::{Form, HttpConfig, HttpError, HttpErrorCode, Part, RequestBody, RequestConfig};
-  use futures_util::stream;
-  use std::sync::{Arc, Mutex};
-
-  // Unpredictable 128-bit hex boundaries
-  let f1 = Form::new();
-  let f2 = Form::new();
-  assert_eq!(f1.boundary().len(), 32);
-  assert!(f1.boundary().bytes().all(|b| b.is_ascii_hexdigit()));
-  assert_ne!(f1.boundary(), f2.boundary());
-
-  // Validation rejects invalid boundaries, MIME types, and custom headers
-  for bad in ["", &"a".repeat(71), "trailing ", "bad\r\nboundary", "bad\"quote"] {
-    assert_eq!(Form::with_boundary(bad).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-  }
-  assert_eq!(Part::text("x").mime_str("").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-  assert_eq!(Part::text("x").mime_str("text/plain\r\nX-Inject: 1").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-  assert_eq!(Part::text("x").header("Bad Name", "val").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-  assert_eq!(Part::text("x").header("X-Test", "val\r\nEvil: 1").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-
-  let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>, Vec<u8>)>::new()));
-  let cap_s = Arc::clone(&captured);
-  let srv = crate::common::spawn_http_server(move |r| {
-    let cap = Arc::clone(&cap_s);
-    async move {
-      if r.path == "/redir" {
-        return (307, vec![("Location".into(), "/upload".into())], Vec::new());
-      }
-      let ct = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).and_then(|(_, v)| v.first().cloned());
-      let cl = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.first().cloned());
-      cap.lock().unwrap().push((ct, cl, r.body));
-      crate::common::ok_text(b"uploaded")
-    }
-  })
-  .await;
-  let (_ctx, http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
-
-  // 1. Buffered fast-path with text, file (inferred MIME), custom MIME, custom header, and CRLF/quote escaping
-  let buffered_form = Form::with_boundary("cordis-test-boundary-1")
-    .unwrap()
-    .text("meta\"line\r\nname", "hello")
-    .part("avatar", Part::bytes(vec![0x89, b'P', b'N', b'G']).file_name("my\"pic\r\n.png").header("X-Part-Id", "42").unwrap())
-    .part("payload", Part::text(r#"{"ok":true}"#).mime_str("application/json").unwrap());
-  let buffered_body = RequestBody::multipart(buffered_form);
-  assert!(buffered_body.is_replayable());
-  let expected_len = buffered_body.content_length().expect("buffered multipart has exact content_length");
-  let resp1 = http.post("/upload").body(buffered_body).send().await.unwrap();
-  assert_eq!((resp1.status, resp1.text().await.unwrap().as_str()), (200, "uploaded"));
-
-  // 2. Buffered multipart via RequestConfig across 307 redirect (replayable)
-  let redir_form = Form::with_boundary("redir-b").unwrap().text("k", "v");
-  let resp2 = http.request("/redir", RequestConfig::new().method("POST").multipart(redir_form)).await.unwrap();
-  assert_eq!((resp2.status, resp2.text().await.unwrap().as_str()), (200, "uploaded"));
-
-  // 3. Streaming multipart with known lengths -> exact Content-Length
-  let s1 = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"chunk-1-")), Ok(Bytes::from_static(b"chunk-2"))]);
-  let s2 = stream::iter(vec![Ok::<ntex::util::Bytes, HttpError>(ntex::util::Bytes::from_static(b"native-bytes"))]);
-  let known_stream_form = Form::with_boundary("stream-known-b")
-    .unwrap()
-    .text("note", "attached")
-    .part("file1", Part::stream_with_length(s1, 15).file_name("report.txt"))
-    .part("file2", Part::native_stream_with_length(s2, 12).mime_str("application/octet-stream").unwrap());
-  let known_body = RequestBody::multipart(known_stream_form);
-  assert!(!known_body.is_replayable());
-  let known_len = known_body.content_length().expect("all streaming parts have known length");
-  let resp3 = http.post("/upload").body(known_body).send().await.unwrap();
-  assert_eq!((resp3.status, resp3.text().await.unwrap().as_str()), (200, "uploaded"));
-
-  // 4. Streaming multipart with unknown length -> chunked encoding
-  let unknown_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"part-a-")), Ok(Bytes::from_static(b"part-b"))]);
-  let unknown_form = Form::with_boundary("stream-unknown-b").unwrap().part("blob", Part::stream(unknown_stream));
-  let resp4 = http.post("/upload").multipart(unknown_form).send().await.unwrap();
-  assert_eq!((resp4.status, resp4.text().await.unwrap().as_str()), (200, "uploaded"));
-
-  let log = captured.lock().unwrap();
-  assert_eq!(log.len(), 4);
-
-  // Verify buffered payload & escaping
-  assert_eq!(log[0].0.as_deref(), Some("multipart/form-data; boundary=cordis-test-boundary-1"));
-  assert_eq!(log[0].1.as_deref(), Some(expected_len.to_string().as_str()));
-  let expected_buf = concat!(
-    "--cordis-test-boundary-1\r\n", "Content-Disposition: form-data; name=\"meta%22line%0D%0Aname\"\r\n\r\n", "hello\r\n", "--cordis-test-boundary-1\r\n",
-    "Content-Disposition: form-data; name=\"avatar\"; filename=\"my%22pic%0D%0A.png\"\r\n", "Content-Type: image/png\r\n", "X-Part-Id: 42\r\n\r\n",
-  );
-  assert!(log[0].2.starts_with(expected_buf.as_bytes()));
-  assert!(
-    log[0].2.ends_with(b"\r\n--cordis-test-boundary-1\r\nContent-Disposition: form-data; name=\"payload\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}\r\n--cordis-test-boundary-1--\r\n")
-  );
-
-  // Verify 307 redirect replay
-  assert_eq!(log[1].0.as_deref(), Some("multipart/form-data; boundary=redir-b"));
-  assert_eq!(log[1].2.as_slice(), b"--redir-b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--redir-b--\r\n");
-
-  // Verify known-length streaming payload
-  assert_eq!(log[2].0.as_deref(), Some("multipart/form-data; boundary=stream-known-b"));
-  assert_eq!(log[2].1.as_deref(), Some(known_len.to_string().as_str()));
-  assert_eq!(log[2].2.len() as u64, known_len);
-  let body2 = std::str::from_utf8(&log[2].2).unwrap();
-  assert!(body2.contains("Content-Disposition: form-data; name=\"file1\"; filename=\"report.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nchunk-1-chunk-2"));
-  assert!(body2.contains("Content-Disposition: form-data; name=\"file2\"\r\nContent-Type: application/octet-stream\r\n\r\nnative-bytes\r\n--stream-known-b--\r\n"));
-
-  // Verify unknown-length chunked streaming payload
-  assert_eq!(log[3].0.as_deref(), Some("multipart/form-data; boundary=stream-unknown-b"));
-  assert_eq!(log[3].2.as_slice(), b"--stream-unknown-b\r\nContent-Disposition: form-data; name=\"blob\"\r\n\r\npart-a-part-b\r\n--stream-unknown-b--\r\n");
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn multipart_file_helpers_disk_upload_mime_length_empty_and_errors() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{Form, HttpConfig, Part, RequestBody};
-  use std::io::ErrorKind;
-  use std::sync::{Arc, Mutex};
-
-  let tmp = crate::common::TempDir::new("multipart-file-helpers");
-  let txt_path = tmp.path().join("notes.txt");
-  let png_path = tmp.path().join("pixel.png");
-  let large_path = tmp.path().join("payload.bin");
-  let empty_path = tmp.path().join("empty.json");
-  let missing_path = tmp.path().join("does-not-exist.txt");
-
-  let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-  let large_bytes: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
-  std::fs::write(&txt_path, b"hello from disk").unwrap();
-  std::fs::write(&png_path, &png_bytes).unwrap();
-  std::fs::write(&large_path, &large_bytes).unwrap();
-  std::fs::write(&empty_path, b"").unwrap();
-
-  // Missing paths propagate std::io::ErrorKind::NotFound for both Part::file and Form::file
-  let part_missing_err = Part::file(&missing_path).await.unwrap_err();
-  assert_eq!(part_missing_err.kind(), ErrorKind::NotFound);
-  let form_missing_err = Form::new().file("missing", &missing_path).await.unwrap_err();
-  assert_eq!(form_missing_err.kind(), ErrorKind::NotFound);
-
-  let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>, Vec<u8>)>::new()));
-  let cap_s = Arc::clone(&captured);
-  let srv = crate::common::spawn_http_server(move |r| {
-    let cap = Arc::clone(&cap_s);
-    async move {
-      let ct = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).and_then(|(_, v)| v.first().cloned());
-      let cl = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.first().cloned());
-      cap.lock().unwrap().push((ct, cl, r.body));
-      crate::common::ok_text(b"ok")
-    }
-  })
-  .await;
-  let (_ctx, http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
-
-  // 1. Multi-file upload via Form::file and Part::file (multi-chunk, inferred MIME, custom header, exact Content-Length)
-  let custom_png_part = Part::file(&png_path).await.unwrap().header("X-Source", "disk").unwrap();
-  let form = Form::with_boundary("disk-upload-b").unwrap().text("meta", "v1").file("notes", &txt_path).await.unwrap().part("image", custom_png_part).file("blob", &large_path).await.unwrap();
-  let body = RequestBody::multipart(form);
-  assert!(!body.is_replayable());
-  let expected_len = body.content_length().expect("regular files compute exact Content-Length");
-  let resp = http.post("/upload").body(body).send().await.unwrap();
-  assert_eq!((resp.status, resp.text().await.unwrap().as_str()), (200, "ok"));
-
-  // 2. Empty file upload computes exact Content-Length and infers MIME type
-  let empty_form = Form::with_boundary("empty-file-b").unwrap().file("empty", &empty_path).await.unwrap();
-  let empty_body = RequestBody::multipart(empty_form);
-  let empty_len = empty_body.content_length().expect("empty regular file has exact Content-Length");
-  let empty_resp = http.post("/upload").body(empty_body).send().await.unwrap();
-  assert_eq!((empty_resp.status, empty_resp.text().await.unwrap().as_str()), (200, "ok"));
-
-  {
-    let log = captured.lock().unwrap();
-    assert_eq!(log.len(), 2);
-
-    // Verify multi-file upload framing, inferred MIME types, exact Content-Length, and binary contents
-    assert_eq!(log[0].0.as_deref(), Some("multipart/form-data; boundary=disk-upload-b"));
-    assert_eq!(log[0].1.as_deref(), Some(expected_len.to_string().as_str()));
-    assert_eq!(log[0].2.len() as u64, expected_len);
-    let mut expected_payload = Vec::new();
-    expected_payload.extend_from_slice(
-      concat!(
-        "--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"meta\"\r\n\r\n", "v1\r\n", "--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"notes\"; filename=\"notes.txt\"\r\n",
-        "Content-Type: text/plain; charset=utf-8\r\n\r\n", "hello from disk\r\n", "--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\n",
-        "Content-Type: image/png\r\n", "X-Source: disk\r\n\r\n",
-      )
-      .as_bytes(),
-    );
-    expected_payload.extend_from_slice(&png_bytes);
-    expected_payload.extend_from_slice(
-      concat!("\r\n--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"blob\"; filename=\"payload.bin\"\r\n", "Content-Type: application/octet-stream\r\n\r\n",).as_bytes(),
-    );
-    expected_payload.extend_from_slice(&large_bytes);
-    expected_payload.extend_from_slice(b"\r\n--disk-upload-b--\r\n");
-    assert_eq!(log[0].2, expected_payload);
-
-    // Verify empty file framing and exact Content-Length
-    let expected_empty = concat!(
-      "--empty-file-b\r\n", "Content-Disposition: form-data; name=\"empty\"; filename=\"empty.json\"\r\n", "Content-Type: application/json; charset=utf-8\r\n\r\n", "\r\n--empty-file-b--\r\n",
-    );
-    assert_eq!(log[1].0.as_deref(), Some("multipart/form-data; boundary=empty-file-b"));
-    assert_eq!(log[1].1.as_deref(), Some(empty_len.to_string().as_str()));
-    assert_eq!(log[1].2.len() as u64, empty_len);
-    assert_eq!(log[1].2.as_slice(), expected_empty.as_bytes());
-  }
-
-  // 3. Directories are rejected immediately with std::io::ErrorKind::IsADirectory
-  #[cfg(unix)]
-  {
-    let part_dir_err = Part::file(tmp.path()).await.unwrap_err();
-    assert_eq!(part_dir_err.kind(), ErrorKind::IsADirectory);
-    let form_dir_err = Form::with_boundary("dir-b").unwrap().file("dir", tmp.path()).await.unwrap_err();
-    assert_eq!(form_dir_err.kind(), ErrorKind::IsADirectory);
-  }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
@@ -999,150 +725,25 @@ async fn concurrent_streaming_codecs_use_thread_local_pools() {
     h.await.unwrap();
   }
 }
-
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 #[tokio::test]
-async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
+async fn tls_der_parse_error_handling() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use bytes::Bytes;
-  use cordis_http::{Form, HttpError, HttpErrorCode, Part, RequestBody};
-  use futures_util::{StreamExt, stream};
-
-  // 1. Empty form (buffered)
-  let empty = Form::with_boundary("empty-b").unwrap().into_body();
-  assert_eq!(empty.default_content_type(), Some("multipart/form-data; boundary=empty-b"));
-  assert_eq!(empty.as_bytes(), Some(b"--empty-b--\r\n".as_slice()));
-  assert_eq!(empty.content_length(), Some(13));
-
-  // 2. Quoted vs. unquoted boundary (buffered)
-  let non_token = "part 1/2:a=b(c),d?e";
-  let buf_quoted = Form::with_boundary(non_token).unwrap().text("k", "v").into_body();
-  assert_eq!(buf_quoted.default_content_type(), Some("multipart/form-data; boundary=\"part 1/2:a=b(c),d?e\""));
-  let buf_bytes = buf_quoted.as_bytes().unwrap();
-  assert!(buf_bytes.starts_with(b"--part 1/2:a=b(c),d?e\r\n"));
-  assert!(buf_bytes.ends_with(b"\r\n--part 1/2:a=b(c),d?e--\r\n"));
-
-  // 3. Streaming form with quoted boundary + buffered part > INLINE_BUFFERED_PART_MAX (YieldChunk) + streaming part
-  let large_part = vec![b'X'; 5_000];
-  let tail_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::new()), Ok(Bytes::from_static(b"tail-data"))]);
-  let stream_form = Form::with_boundary(non_token).unwrap().part("big", Part::bytes(large_part.clone())).part("tail", Part::stream_with_length(tail_stream, 9));
-  let stream_body = RequestBody::multipart(stream_form);
-  assert_eq!(stream_body.default_content_type(), Some("multipart/form-data; boundary=\"part 1/2:a=b(c),d?e\""));
-  let expected_len = stream_body.content_length().expect("streaming form with known lengths has content_length");
-  let mut st = stream_body.take_stream().expect("native multipart stream");
-  let mut chunks = Vec::new();
-  while let Some(item) = st.next().await {
-    chunks.push(item.unwrap());
-  }
-  // YieldChunk produces the 5000-byte part as its own chunk (not inlined into the header chunk)
-  assert!(chunks.iter().any(|c| c.len() == 5_000 && c.as_ref() == large_part.as_slice()));
-  let joined: Vec<u8> = chunks.into_iter().flat_map(|c| c.to_vec()).collect();
-  assert_eq!(joined.len() as u64, expected_len);
-  assert!(joined.starts_with(b"--part 1/2:a=b(c),d?e\r\n"));
-  assert!(joined.ends_with(b"tail-data\r\n--part 1/2:a=b(c),d?e--\r\n"));
-
-  // 4. Stream error termination: error propagates and subsequent polls return None
-  let failing =
-    stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"ok-prefix")), Err(HttpError::network("POST", "http://example.test", "stream boom", None)), Ok(Bytes::from_static(b"never-emitted"))]);
-  let err_body = RequestBody::multipart(Form::with_boundary("err-b").unwrap().part("f", Part::stream(failing)));
-  let mut err_st = err_body.take_stream().unwrap();
-  let first = err_st.next().await.unwrap().unwrap();
-  assert!(first.starts_with(b"--err-b\r\n"));
-  let second = err_st.next().await.unwrap().unwrap();
-  assert_eq!(second.as_ref(), b"ok-prefix");
-  let third = err_st.next().await.unwrap().unwrap_err();
-  assert_eq!(third.code(), Some(HttpErrorCode::NetworkError));
-  assert!(err_st.next().await.is_none());
+  use cordis_http::{ClientIdentity, HttpErrorCode, HttpTlsConfig, build_rustls_client_config};
+  let bad_der_tls = HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![vec![0x30, 0x82, 0x01, 0x01]], vec![0xDE, 0xAD, 0xBE, 0xEF]));
+  let err = build_rustls_client_config(&bad_der_tls, vec![b"http/1.1".to_vec()]).unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+  assert!(err.message().contains("invalid client key DER"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
+async fn request_body_take_stream_adapts_native_stream() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{ProxyConfig, ResolvedProxy};
-  use url::Url;
-  use zeroize::{Zeroize, ZeroizeOnDrop};
-
-  const fn assert_zeroize_on_drop<T: Zeroize + ZeroizeOnDrop>() {}
-  assert_zeroize_on_drop::<ProxyConfig>();
-  assert_zeroize_on_drop::<ResolvedProxy>();
-
-  let mut pcfg = ProxyConfig::http("http://u:s1@proxy.local:8080").with_https_proxy("http://u:s2@proxy.local:8443").with_no_proxy("localhost");
-  pcfg.all_proxy = Some("http://u:s3@proxy.local:9000".into());
-  pcfg.zeroize();
-  assert!(pcfg.http_proxy.is_none() && pcfg.https_proxy.is_none() && pcfg.all_proxy.is_none());
-  assert_eq!(pcfg.no_proxy.as_deref(), Some("localhost"));
-
-  // Credentialed proxy resolution bypasses TLS_PROXY while returning accurate Basic auth
-  let target_http = Url::parse("http://example.com/resource").unwrap();
-  let p1 = ProxyConfig::http("http://alice:secret1@proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
-  let p2 = ProxyConfig::http("http://bob:secret2@proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
-  assert_ne!(p1.authorization(), p2.authorization());
-  assert!(p1.authorization().is_some_and(|a| a.starts_with("Basic ")));
-  assert!(p2.authorization().is_some_and(|a| a.starts_with("Basic ")));
-  let p_plain = ProxyConfig::http("http://proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
-  assert!(p_plain.authorization().is_none());
-
-  // TLS DER parse-error handling
-  #[cfg(feature = "tls")]
-  {
-    use cordis_http::{ClientIdentity, HttpErrorCode, HttpTlsConfig, build_rustls_client_config};
-    let bad_der_tls = HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![vec![0x30, 0x82, 0x01, 0x01]], vec![0xDE, 0xAD, 0xBE, 0xEF]));
-    let err = build_rustls_client_config(&bad_der_tls, vec![b"http/1.1".to_vec()]).unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(err.message().contains("invalid client key DER"));
-  }
-
-  // Authenticated CONNECT proxy handshake (verifying Zeroizing wire request buffer sends Proxy-Authorization)
-  #[cfg(feature = "tls")]
-  {
-    use cordis_http::{HttpConfig, HttpErrorCode};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    let seen_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let seen_bg = std::sync::Arc::clone(&seen_req);
-    let srv_task = tokio::spawn(async move {
-      let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = vec![0u8; 4096];
-      let mut total = 0usize;
-      while total < buf.len() {
-        let n = sock.read(&mut buf[total..]).await.unwrap();
-        if n == 0 {
-          break;
-        }
-        total += n;
-        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-          break;
-        }
-      }
-      *seen_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..total]).into_owned();
-      let _ = sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
-    });
-    let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(format!("http://alice:topsecret@127.0.0.1:{}", proxy_addr.port()))));
-    let err = http.get("https://target.example:443/hello").timeout(3_000).send().await.unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
-    assert!(err.message().contains("407"));
-    srv_task.await.unwrap();
-    let wire = seen_req.lock().unwrap().clone();
-    assert!(wire.starts_with("CONNECT target.example:443 HTTP/1.1\r\n"));
-    assert!(wire.contains("Proxy-Authorization: Basic YWxpY2U6dG9wc2VjcmV0\r\n"));
-    ctx.fiber().dispose().await.unwrap();
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn request_body_take_stream_adapts_native_stream_and_multipart() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use bytes::Bytes;
-  use cordis_http::{FetchFuture, FetchInit, Form, Http, HttpConfig, HttpError, HttpResponse, HttpTransport, Part, RequestBody};
+  use cordis_http::{HttpError, RequestBody};
   use futures_util::{StreamExt, stream};
-  use std::sync::{Arc, Mutex};
 
-  // 1. Direct RequestBody::native_stream is consumable via portable take_stream() once.
+  // Direct RequestBody::native_stream is consumable via portable take_stream() once.
   let native_body = RequestBody::native_stream(
     stream::iter(vec![Ok::<ntex::util::Bytes, HttpError>(ntex::util::Bytes::from_static(b"alpha-")), Ok(ntex::util::Bytes::from_static(b"beta"))]),
     Some("application/octet-stream".into()),
@@ -1154,52 +755,6 @@ async fn request_body_take_stream_adapts_native_stream_and_multipart() {
   }
   assert_eq!(collected, b"alpha-beta");
   assert!(native_body.take_stream().is_none(), "second take_stream must return None");
-
-  // 2. Streaming Form::into_body() (which constructs NativeStream on native) is consumable via take_stream().
-  let part_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"hello ")), Ok(Bytes::from_static(b"multipart"))]);
-  let form_body = Form::with_boundary("wave43a").unwrap().text("meta", "v1").part("file", Part::stream_with_length(part_stream, 15).file_name("note.txt")).into_body();
-  let expected_len = form_body.content_length().expect("known content length");
-  let mut form_stream = form_body.take_stream().expect("take_stream must yield multipart NativeStream");
-  let mut form_bytes = Vec::new();
-  while let Some(chunk) = form_stream.next().await {
-    form_bytes.extend_from_slice(&chunk.unwrap());
-  }
-  assert_eq!(form_bytes.len() as u64, expected_len);
-  let form_text = String::from_utf8(form_bytes).unwrap();
-  assert!(form_text.contains("name=\"meta\"\r\n\r\nv1\r\n"));
-  assert!(form_text.contains("name=\"file\"; filename=\"note.txt\""));
-  assert!(form_text.contains("hello multipart\r\n--wave43a--\r\n"));
-  assert!(form_body.take_stream().is_none());
-
-  // 3. Custom portable HttpTransport calling only init.body.take_stream() receives streaming multipart body.
-  struct PortableCaptureTransport {
-    captured: Arc<Mutex<Vec<u8>>>,
-  }
-  impl HttpTransport for PortableCaptureTransport {
-    fn fetch(&self, _url: Url, init: FetchInit) -> FetchFuture {
-      let captured = Arc::clone(&self.captured);
-      Box::pin(async move {
-        let mut s = init.body.take_stream().expect("portable transport must receive multipart stream via take_stream");
-        let mut out = Vec::new();
-        while let Some(chunk) = s.next().await {
-          out.extend_from_slice(&chunk?);
-        }
-        *captured.lock().unwrap() = out;
-        Ok(HttpResponse::new(200, "OK", "captured"))
-      })
-    }
-  }
-  let captured = Arc::new(Mutex::new(Vec::new()));
-  let transport = Arc::new(PortableCaptureTransport { captured: Arc::clone(&captured) });
-  let ctx = cordis_core::Context::new();
-  let http = Http::register_with_transport(&ctx, HttpConfig::new().block_private_ips(false), transport).unwrap();
-  let form = Form::with_boundary("custom-t").unwrap().part("upload", Part::stream(stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"streamed-payload"))])));
-  let resp = http.post("http://example.test/upload").multipart(form).send().await.unwrap();
-  assert_eq!(resp.status, 200);
-  let wire = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
-  assert!(wire.contains("streamed-payload"));
-  assert!(wire.ends_with("--custom-t--\r\n"));
-  ctx.fiber().dispose().await.unwrap();
 }
 
 #[test]
@@ -1304,75 +859,6 @@ async fn native_fetch_strict_framing_rejects_non_ascii_ows_and_signed_content_le
   assert_eq!(err.code(), Some(HttpErrorCode::ProtocolError), "expected ProtocolError for signed response Content-Length, got {err:?}");
   srv.abort();
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn socks4_dual_stack_streaming_request_filters_ipv4_before_connecting() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use bytes::Bytes;
-  use cordis_http::{HttpConfig, HttpError, HttpErrorCode, ProxyConfig, RequestBody};
-  use futures_util::stream;
-  use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-  use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-  };
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::{TcpListener, TcpStream};
-
-  let origin = crate::common::spawn_http_sync(|req| crate::common::ok_text(format!("echo:{}", String::from_utf8_lossy(&req.body)))).await;
-  let proxy_accepts = Arc::new(AtomicUsize::new(0));
-  let accepts_c = Arc::clone(&proxy_accepts);
-  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let proxy_addr = proxy_listener.local_addr().unwrap();
-  let proxy_srv = tokio::spawn(async move {
-    while let Ok((mut client, _)) = proxy_listener.accept().await {
-      accepts_c.fetch_add(1, Ordering::SeqCst);
-      tokio::spawn(async move {
-        let mut hdr = [0u8; 8];
-        if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x04 || hdr[1] != 0x01 {
-          return;
-        }
-        let port = u16::from_be_bytes([hdr[2], hdr[3]]);
-        let ip = Ipv4Addr::new(hdr[4], hdr[5], hdr[6], hdr[7]);
-        let mut b = [0u8; 1];
-        while client.read_exact(&mut b).await.is_ok() && b[0] != 0 {}
-        let Ok(mut upstream) = TcpStream::connect(SocketAddr::from((ip, port))).await else {
-          let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
-          return;
-        };
-        let _ = client.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).await;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-      });
-    }
-  });
-
-  let dual_stack = vec![SocketAddr::from((Ipv6Addr::LOCALHOST, origin.addr().port())), origin.addr()];
-  for scheme in ["socks4", "socks4a"] {
-    proxy_accepts.store(0, Ordering::SeqCst);
-    let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().block_private_ips(false).proxy(ProxyConfig::all(format!("{scheme}://{proxy_addr}"))));
-    let body_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"stream-")), Ok(Bytes::from_static(b"payload"))]);
-    let resp = http
-      .post(format!("http://dual-stack.example.test:{}/upload", origin.addr().port()))
-      .pinned_addrs(dual_stack.clone())
-      .body(RequestBody::stream(Box::pin(body_stream), None))
-      .send()
-      .await
-      .unwrap_or_else(|e| panic!("{scheme} dual-stack streaming request failed: {e}"));
-    assert_eq!(resp.text().await.unwrap(), "echo:stream-payload");
-    assert_eq!(proxy_accepts.load(Ordering::SeqCst), 1, "{scheme} must not waste a proxy connection on IPv6 before IPv4");
-
-    // IPv6-only pinned address list must fail immediately with ConfigError and 0 proxy connections.
-    proxy_accepts.store(0, Ordering::SeqCst);
-    let v6_only = vec![SocketAddr::from((Ipv6Addr::LOCALHOST, origin.addr().port()))];
-    let err = http.get("http://v6-only.example.test/").pinned_addrs(v6_only).send().await.unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert_eq!(proxy_accepts.load(Ordering::SeqCst), 0, "{scheme} must not connect to proxy for IPv6-only target");
-    ctx.fiber().dispose().await.unwrap();
-  }
-  proxy_srv.abort();
-}
-
 #[test]
 fn http_tls_config_native_roots_accessor_digest_serde_and_builder() {
   use cordis_http::{HttpTlsConfig, from_postcard_bytes, to_postcard_bytes};
@@ -1834,9 +1320,8 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
 
 #[test]
 fn debug_redacts_credentials_in_config_redirect_hop_headers_and_patches() {
-  use cordis_http::{HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders, RedirectHop, ResolvedProxy, sanitize_url};
+  use cordis_http::{HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders, RedirectHop, sanitize_url};
   use url::Url;
-  use zeroize::Zeroize;
 
   // 1. HttpConfig::fmt sanitizes base_url (userinfo + sensitive query params)
   let cfg = HttpConfig::new().base_url("https://alice:top-secret-pw@api.example.com:8443/v1?api_key=sk_live_999&token=tok_abc&page=2#sec");
@@ -1903,21 +1388,6 @@ fn debug_redacts_credentials_in_config_redirect_hop_headers_and_patches() {
     assert!(!patch_dbg.contains(secret), "HeaderPatch Debug leaked {secret:?}: {patch_dbg}");
   }
   assert!(patch_dbg.contains("[REDACTED]") && patch_dbg.contains("text/plain") && patch_dbg.contains("multi-ok") && patch_dbg.contains("Omit"), "HeaderPatch Debug unexpected output: {patch_dbg}");
-
-  // 6. ResolvedProxy wraps authorization in Zeroizing<String> and redacts HTTP & SOCKS credentials in Debug
-  let mut http_proxy = ResolvedProxy::from_url("http://proxyuser:proxypass@proxy.example:8080").unwrap();
-  assert!(http_proxy.authorization().is_some_and(|a| a.starts_with("Basic ")));
-  let http_proxy_dbg = format!("{http_proxy:?}");
-  assert!(!http_proxy_dbg.contains("proxyuser") && !http_proxy_dbg.contains("proxypass") && !http_proxy_dbg.contains("Basic ") && http_proxy_dbg.contains("[REDACTED]"));
-  http_proxy.zeroize();
-  assert!(http_proxy.authorization().is_none() && http_proxy.auth_digest().is_none());
-
-  let mut socks_proxy = ResolvedProxy::from_url("socks5h://socksuser:sockspass@proxy.example:1080").unwrap();
-  assert!(socks_proxy.authorization().is_none() && socks_proxy.auth_digest().is_some());
-  let socks_proxy_dbg = format!("{socks_proxy:?}");
-  assert!(!socks_proxy_dbg.contains("socksuser") && !socks_proxy_dbg.contains("sockspass") && socks_proxy_dbg.contains("[REDACTED]"));
-  socks_proxy.zeroize();
-  assert!(socks_proxy.auth_digest().is_none());
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
@@ -2097,7 +1567,7 @@ async fn sensitive_query_redirect_preserves_unredacted_url_and_redacts_response_
 
 #[test]
 fn wave1_ipv6_supernets_match_ipv4_mapped_in_ip_range_host_pattern_set_and_no_proxy() {
-  use cordis_http::{HostPatternSet, IpRange, ProxyConfig};
+  use cordis_http::{HostPatternSet, IpRange};
   use std::net::IpAddr;
 
   let mapped_a: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
@@ -2117,10 +1587,6 @@ fn wave1_ipv6_supernets_match_ipv4_mapped_in_ip_range_host_pattern_set_and_no_pr
     assert!(set.matches_host("[::ffff:10.0.0.1]"), "HostPatternSet({cidr}) must match_host [::ffff:10.0.0.1]");
     assert!(set.matches_url(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()), "HostPatternSet({cidr}) must match_url");
     assert!(!set.matches_cidr_ip(plain_v4), "HostPatternSet({cidr}) must not match plain IPv4");
-
-    let proxy = ProxyConfig::http("http://proxy.example.test:8080").with_no_proxy(cidr);
-    assert!(proxy.resolve_for(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()).unwrap().is_none(), "no_proxy={cidr} must bypass mapped IPv6");
-    assert!(proxy.resolve_for(&Url::parse("http://10.0.0.1/").unwrap()).unwrap().is_some(), "no_proxy={cidr} must still proxy plain IPv4");
   }
 
   let any_v6 = IpRange::parse("::/0").unwrap();
@@ -2570,127 +2036,6 @@ async fn native_fast_hash_keepalive_reuse_and_custom_dns_isolation() {
 
   ctx.fiber().dispose().await.unwrap();
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn multipart_stream_enforces_declared_part_lengths() {
-  use bytes::Bytes;
-  use cordis_http::{Form, HttpError, Part, RequestBody};
-  use futures_util::{StreamExt, stream};
-
-  async fn drain_multipart(body: RequestBody) -> (Vec<u8>, Option<HttpError>, bool) {
-    let mut emitted = Vec::new();
-    let mut first_err = None;
-    let mut ended_after_err = true;
-    match body {
-      RequestBody::Stream { stream, .. } => {
-        let mut s = stream.lock().unwrap().take().unwrap();
-        while let Some(item) = s.next().await {
-          match item {
-            Ok(chunk) => emitted.extend_from_slice(&chunk),
-            Err(err) => {
-              first_err = Some(err);
-              ended_after_err = s.next().await.is_none();
-              break;
-            }
-          }
-        }
-      }
-      other => panic!("expected streaming RequestBody, got {other:?}"),
-    }
-    (emitted, first_err, ended_after_err)
-  }
-
-  // 1. Under-emitting stream fails with ProtocolError on early EOF
-  let under_part = Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"abcd"))]), 10);
-  let under_body = Form::with_boundary("b-under").unwrap().part("f", under_part).into_body();
-  assert!(under_body.content_length().is_some());
-  let (emitted, err, ended) = drain_multipart(under_body).await;
-  assert!(emitted.ends_with(b"abcd"));
-  let err = err.expect("under-emitting stream must fail");
-  assert!(err.is_protocol(), "expected ProtocolError, got {err:?}");
-  assert!(!err.is_retryable());
-  assert!(ended, "stream must transition to Done after ProtocolError");
-
-  // 2. Over-emitting stream fails with ProtocolError before emitting extra bytes
-  let over_part = Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"abc")), Ok(Bytes::from_static(b"defg"))]), 5);
-  let over_body = Form::with_boundary("b-over").unwrap().part("f", over_part).into_body();
-  let (emitted, err, ended) = drain_multipart(over_body).await;
-  assert!(emitted.ends_with(b"abc"), "oversized chunk must not be emitted");
-  let err = err.expect("over-emitting stream must fail");
-  assert!(err.is_protocol(), "expected ProtocolError, got {err:?}");
-  assert!(ended);
-
-  // 3. Trailing non-empty chunk after remaining reaches 0 fails before emitting extra bytes
-  let trailing_part = Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"hello")), Ok(Bytes::from_static(b"!"))]), 5);
-  let trailing_body = Form::with_boundary("b-trail").unwrap().part("f", trailing_part).into_body();
-  let (emitted, err, ended) = drain_multipart(trailing_body).await;
-  assert!(emitted.ends_with(b"hello"));
-  assert!(err.expect("trailing chunk must fail").is_protocol());
-  assert!(ended);
-
-  // 4. Exact-length stream with interleaved empty chunks succeeds
-  let exact_chunks = [Ok(Bytes::new()), Ok(Bytes::from_static(b"abc")), Ok(Bytes::new()), Ok(Bytes::from_static(b"def")), Ok(Bytes::new())];
-  let exact_body = Form::with_boundary("b-exact").unwrap().part("f", Part::stream_with_length(stream::iter(exact_chunks), 6)).into_body();
-  let declared_len = exact_body.content_length().expect("exact stream has Content-Length");
-  let (emitted, err, _) = drain_multipart(exact_body).await;
-  assert!(err.is_none(), "exact-length stream with empty chunks must succeed: {err:?}");
-  assert_eq!(emitted.len() as u64, declared_len);
-  assert_eq!(emitted, b"--b-exact\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nabcdef\r\n--b-exact--\r\n");
-
-  // 5. Zero-byte declared stream: empty succeeds, non-empty chunk fails before emitting bytes
-  let zero_ok_body = Form::with_boundary("b-z0").unwrap().part("f", Part::stream_with_length(stream::iter([Ok(Bytes::new())]), 0)).into_body();
-  let zero_ok_len = zero_ok_body.content_length().unwrap();
-  let (emitted, err, _) = drain_multipart(zero_ok_body).await;
-  assert!(err.is_none());
-  assert_eq!(emitted.len() as u64, zero_ok_len);
-
-  let zero_bad_body = Form::with_boundary("b-z1").unwrap().part("f", Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"x"))]), 0)).into_body();
-  let (emitted, err, ended) = drain_multipart(zero_bad_body).await;
-  assert!(!emitted.ends_with(b"x"));
-  assert!(err.expect("non-empty chunk on zero-length part must fail").is_protocol());
-  assert!(ended);
-
-  // 6. Unsized stream succeeds with arbitrary bytes
-  let unsized_body = Form::with_boundary("b-unsized").unwrap().part("f", Part::stream(stream::iter([Ok(Bytes::from_static(b"one")), Ok(Bytes::from_static(b"two"))]))).into_body();
-  assert_eq!(unsized_body.content_length(), None);
-  let (emitted, err, _) = drain_multipart(unsized_body).await;
-  assert!(err.is_none());
-  assert_eq!(emitted, b"--b-unsized\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nonetwo\r\n--b-unsized--\r\n");
-
-  // 7. File truncated, grown, and zero-byte file grown after Part::file
-  let tmp = crate::common::TempDir::new("multipart-bounds");
-
-  let trunc_path = tmp.path().join("trunc.bin");
-  std::fs::write(&trunc_path, b"0123456789abcdef").unwrap();
-  let trunc_part = Part::file(&trunc_path).await.unwrap();
-  std::fs::OpenOptions::new().write(true).open(&trunc_path).unwrap().set_len(4).unwrap();
-  let (_, err, ended) = drain_multipart(Form::with_boundary("b-trunc").unwrap().part("f", trunc_part).into_body()).await;
-  assert!(err.expect("truncated file must fail").is_protocol());
-  assert!(ended);
-
-  let grow_path = tmp.path().join("grow.bin");
-  std::fs::write(&grow_path, b"1234").unwrap();
-  let grow_part = Part::file(&grow_path).await.unwrap();
-  std::fs::write(&grow_path, b"123456789012").unwrap();
-  let (_, err, ended) = drain_multipart(Form::with_boundary("b-grow").unwrap().part("f", grow_part).into_body()).await;
-  assert!(err.expect("grown file must fail").is_protocol());
-  assert!(ended);
-
-  let empty_path = tmp.path().join("empty.bin");
-  std::fs::write(&empty_path, b"").unwrap();
-  let empty_ok_part = Part::file(&empty_path).await.unwrap();
-  let (_, err, _) = drain_multipart(Form::with_boundary("b-e0").unwrap().part("f", empty_ok_part).into_body()).await;
-  assert!(err.is_none(), "unchanged empty file must succeed");
-
-  let empty_grow_part = Part::file(&empty_path).await.unwrap();
-  std::fs::write(&empty_path, b"late").unwrap();
-  let (emitted, err, ended) = drain_multipart(Form::with_boundary("b-e1").unwrap().part("f", empty_grow_part).into_body()).await;
-  assert!(!emitted.ends_with(b"late"));
-  assert!(err.expect("grown empty file must fail").is_protocol());
-  assert!(ended);
-}
-
 #[tokio::test]
 async fn retry_budget_fast_hash_case_insensitivity_port_isolation_and_lru_eviction() {
   use cordis_core::Context;
@@ -2756,9 +2101,8 @@ async fn retry_budget_fast_hash_case_insensitivity_port_isolation_and_lru_evicti
 
 #[test]
 fn host_pattern_set_large_fastmap_promotion_exact_suffix_ip_and_acl() {
-  use cordis_http::{HostPatternSet, ProxyConfig};
+  use cordis_http::HostPatternSet;
   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-  use url::Url;
 
   // Build >8 exact domains, >8 suffix domains, and >8 IPs to force PortTable::Large promotion on all 3 tables
   let mut allow_patterns: Vec<String> = Vec::new();
@@ -2797,183 +2141,7 @@ fn host_pattern_set_large_fastmap_promotion_exact_suffix_ip_and_acl() {
   assert!(!HostPatternSet::allows_host(&allow, Some(&deny), "exact-03.prod.internal"));
   assert!(HostPatternSet::allows_host(&allow, Some(&deny), "ok.suffix-05.cluster.local"));
   assert!(!HostPatternSet::allows_host(&allow, Some(&deny), "blocked-09.suffix-05.cluster.local"));
-
-  // ProxyConfig no_proxy promotion beyond 8 entries with port-scoped rules
-  let mut no_proxy_entries: Vec<String> = Vec::new();
-  for i in 0..10 {
-    no_proxy_entries.push(format!("svc-{i:02}.corp.local:8443"));
-    no_proxy_entries.push(format!("192.168.50.{}:9000", i + 1));
-  }
-  let proxy_cfg = ProxyConfig::http("http://proxy.corp.local:3128").with_https_proxy("http://proxy.corp.local:3128").with_no_proxy(no_proxy_entries.join(","));
-  assert!(proxy_cfg.resolve_for(&Url::parse("https://svc-09.corp.local:8443/v1").unwrap()).unwrap().is_none());
-  assert!(proxy_cfg.resolve_for(&Url::parse("https://sub.svc-09.corp.local:8443/v1").unwrap()).unwrap().is_none());
-  assert!(proxy_cfg.resolve_for(&Url::parse("https://svc-09.corp.local:9443/v1").unwrap()).unwrap().is_some());
-  assert!(proxy_cfg.resolve_for(&Url::parse("http://192.168.50.10:9000/v1").unwrap()).unwrap().is_none());
-  assert!(proxy_cfg.resolve_for(&Url::parse("http://192.168.50.10:9001/v1").unwrap()).unwrap().is_some());
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn multipart_part_file_zero_copy_streaming_and_edge_cases() {
-  use cordis_http::{Form, Part, RequestBody};
-  use futures_util::StreamExt;
-
-  async fn collect_chunks(body: RequestBody) -> Vec<ntex::util::Bytes> {
-    let mut stream = match body {
-      RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
-      other => panic!("expected streaming RequestBody, got {other:?}"),
-    };
-    let mut chunks = Vec::new();
-    while let Some(item) = stream.next().await {
-      chunks.push(item.unwrap());
-    }
-    chunks
-  }
-
-  let tmp = crate::common::TempDir::new("part-file-zero-copy");
-
-  // 1. Empty file (0 bytes)
-  let empty_path = tmp.path().join("empty.txt");
-  std::fs::write(&empty_path, b"").unwrap();
-  let empty_body = Form::with_boundary("b-empty").unwrap().part("f", Part::file(&empty_path).await.unwrap()).into_body();
-  let empty_cl = empty_body.content_length().expect("empty regular file must have exact Content-Length");
-  let empty_chunks = collect_chunks(empty_body).await;
-  let empty_wire: Vec<u8> = empty_chunks.iter().flat_map(|c| c.iter().copied()).collect();
-  assert_eq!(empty_wire.len() as u64, empty_cl);
-  assert_eq!(empty_chunks.len(), 2, "empty file should emit only header and closing boundary chunks");
-  assert_eq!(empty_wire, b"--b-empty\r\nContent-Disposition: form-data; name=\"f\"; filename=\"empty.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\r\n--b-empty--\r\n");
-
-  // 2. Small file (< 64 KiB)
-  let small_path = tmp.path().join("small.bin");
-  let small_data: Vec<u8> = (0..1337).map(|i| (i % 251) as u8).collect();
-  std::fs::write(&small_path, &small_data).unwrap();
-  let small_body = Form::with_boundary("b-small").unwrap().part("f", Part::file(&small_path).await.unwrap()).into_body();
-  let small_cl = small_body.content_length().expect("small regular file must have exact Content-Length");
-  let small_chunks = collect_chunks(small_body).await;
-  let small_wire: Vec<u8> = small_chunks.iter().flat_map(|c| c.iter().copied()).collect();
-  assert_eq!(small_wire.len() as u64, small_cl);
-  let mut expected_small = b"--b-small\r\nContent-Disposition: form-data; name=\"f\"; filename=\"small.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
-  expected_small.extend_from_slice(&small_data);
-  expected_small.extend_from_slice(b"\r\n--b-small--\r\n");
-  assert_eq!(small_wire, expected_small);
-
-  // 3. Multi-chunk file (> 64 KiB, non-aligned tail)
-  let large_path = tmp.path().join("large.bin");
-  let large_data: Vec<u8> = (0..(200 * 1024 + 37)).map(|i| ((i * 31) % 251) as u8).collect();
-  std::fs::write(&large_path, &large_data).unwrap();
-  let large_body = Form::with_boundary("b-large").unwrap().part("f", Part::file(&large_path).await.unwrap()).into_body();
-  let large_cl = large_body.content_length().expect("multi-chunk regular file must have exact Content-Length");
-  let large_chunks = collect_chunks(large_body).await;
-  let large_wire: Vec<u8> = large_chunks.iter().flat_map(|c| c.iter().copied()).collect();
-  assert_eq!(large_wire.len() as u64, large_cl);
-  // Header + at least 4 file chunks (200 KiB + 37 B across 64 KiB chunks) + closing boundary
-  assert!(large_chunks.len() >= 6, "expected multiple file chunks, got {} total chunks", large_chunks.len());
-  let mut expected_large = b"--b-large\r\nContent-Disposition: form-data; name=\"f\"; filename=\"large.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
-  expected_large.extend_from_slice(&large_data);
-  expected_large.extend_from_slice(b"\r\n--b-large--\r\n");
-  assert_eq!(large_wire, expected_large);
-
-  // 4. Partial reads from a non-regular file (Unix FIFO / named pipe)
-  #[cfg(unix)]
-  {
-    let fifo_path = tmp.path().join("stream.fifo");
-    let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo should be available on Unix");
-    assert!(status.success(), "mkfifo failed");
-
-    let fifo_writer_path = fifo_path.clone();
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
-    let writer = std::thread::spawn(move || {
-      use std::io::Write;
-      let mut f = std::fs::OpenOptions::new().write(true).open(&fifo_writer_path).unwrap();
-      f.write_all(b"partial-chunk-1|").unwrap();
-      f.flush().unwrap();
-      ack_rx.recv().unwrap();
-      f.write_all(b"partial-chunk-2|").unwrap();
-      f.flush().unwrap();
-      ack_rx.recv().unwrap();
-      f.write_all(b"partial-chunk-3").unwrap();
-      f.flush().unwrap();
-    });
-
-    let fifo_part = Part::file(&fifo_path).await.unwrap();
-    let fifo_body = Form::with_boundary("b-fifo").unwrap().part("pipe", fifo_part).into_body();
-    assert_eq!(fifo_body.content_length(), None, "FIFO non-regular file must not set Content-Length");
-
-    let mut stream = match fifo_body {
-      RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
-      other => panic!("expected streaming RequestBody, got {other:?}"),
-    };
-    let mut fifo_chunks = Vec::new();
-    let mut chunk_idx = 0usize;
-    while let Some(item) = stream.next().await {
-      let chunk = item.unwrap();
-      fifo_chunks.push(chunk);
-      if chunk_idx >= 1 {
-        let _ = ack_tx.send(());
-      }
-      chunk_idx += 1;
-    }
-    writer.join().unwrap();
-
-    // Header + 3 partial data chunks + closing boundary
-    assert!(fifo_chunks.len() >= 5, "expected separate partial reads from FIFO, got {} chunks", fifo_chunks.len());
-    let fifo_wire: Vec<u8> = fifo_chunks.iter().flat_map(|c| c.iter().copied()).collect();
-    assert_eq!(
-      fifo_wire,
-      b"--b-fifo\r\nContent-Disposition: form-data; name=\"pipe\"; filename=\"stream.fifo\"\r\nContent-Type: application/octet-stream\r\n\r\npartial-chunk-1|partial-chunk-2|partial-chunk-3\r\n--b-fifo--\r\n"
-    );
-  }
-
-  // 5. Directory rejection
-  #[cfg(unix)]
-  {
-    let err = Part::file(tmp.path()).await.unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn part_file_read_error_is_non_retryable_io_error() {
-  use cordis_http::{Form, HttpError, HttpErrorCode, Part, RequestBody, RetryConfig, resolve_retry_policy};
-  use futures_util::StreamExt;
-  use std::error::Error;
-
-  let policy = resolve_retry_policy(&RetryConfig::new().max_retries(3));
-
-  let err = HttpError::io_error("disk read failed");
-  assert_eq!(err.code(), Some(HttpErrorCode::IoError));
-  assert!(err.is_io());
-  assert!(!err.is_network());
-  assert!(!err.is_retryable());
-  assert!(!policy.should_retry(&Err(err)));
-
-  // On Linux, reading `/proc/self/mem` at offset 0 fails with EIO, exercising the live `Part::file` stream error path.
-  #[cfg(target_os = "linux")]
-  {
-    let part = Part::file("/proc/self/mem").await.expect("opening /proc/self/mem must succeed on Linux");
-    let body = Form::with_boundary("b-io-err").unwrap().part("mem", part).into_body();
-    let mut stream = match body {
-      RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
-      other => panic!("expected streaming RequestBody, got {other:?}"),
-    };
-    let mut read_err = None;
-    while let Some(item) = stream.next().await {
-      if let Err(e) = item {
-        read_err = Some(e);
-        break;
-      }
-    }
-    let io_err = read_err.expect("reading /proc/self/mem must produce an I/O error");
-    assert_eq!(io_err.code(), Some(HttpErrorCode::IoError));
-    assert!(io_err.is_io());
-    assert!(!io_err.is_network());
-    assert!(!io_err.is_retryable());
-    assert!(io_err.source().is_some(), "Part::file read error must preserve underlying io::Error source");
-    assert!(!policy.should_retry(&Err(io_err)));
-  }
-}
-
 #[cfg(unix)]
 #[test]
 fn file_url_fifo_rejected_without_blocking_tokio_pool() {
@@ -3098,10 +2266,10 @@ async fn dynamic_http_intercept_set_inject_lifecycle_and_fetch_hook() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn dynamic_http_intercept_ancestor_and_cache_store_preservation() {
+async fn dynamic_http_intercept_ancestor_propagation_and_disposal() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_core::{Component, EffectOutput, Inject, Service};
-  use cordis_http::{CacheConfig, Http, HttpConfig};
+  use cordis_http::{Http, HttpConfig};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3110,40 +2278,33 @@ async fn dynamic_http_intercept_ancestor_and_cache_store_preservation() {
   let srv = crate::common::spawn_http_sync(move |req| {
     let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
     let body = format!("hit={n}|ic={}", req.header("x-intercept").unwrap_or(""));
-    (200, vec![("Content-Type".into(), "text/plain".into()), ("Cache-Control".into(), "public, max-age=60".into())], body.into_bytes())
+    (200, vec![("Content-Type".into(), "text/plain".into())], body.into_bytes())
   })
   .await;
 
-  let (ctx, root_http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()).cache(CacheConfig::new()));
+  let (ctx, root_http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
   let parent = ctx.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
   parent.await_active().await.unwrap();
   let child_ctx = ctx.fiber_context(&parent).unwrap().extend();
   let http = root_http.for_context(&child_ctx);
 
-  // Prime cache and verify unchanged fast-path hit
-  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
-  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
+  assert_eq!(crate::common::get_text(&http, "/init").await, "hit=1|ic=");
   assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-  // Unrelated fiber inject + dispose bumps adm_struct_epoch without dropping cache_store
+  // Unrelated fiber inject + dispose bumps adm_struct_epoch cleanly
   let ep_before = child_ctx.intercept_epoch::<Http>();
   let other = ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([Http::NAME])).unwrap();
   other.await_active().await.unwrap();
   let ep_after_add = child_ctx.intercept_epoch::<Http>();
   assert!(ep_after_add.0 > ep_before.0);
-  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
-  assert_eq!(hits.load(Ordering::SeqCst), 1);
 
   other.dispose().await.unwrap();
   let ep_after_dispose = child_ctx.intercept_epoch::<Http>();
   assert!(ep_after_dispose.0 > ep_after_add.0);
-  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
-  assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-  // Ancestor intercept update takes effect on child_ctx handle while preserving cache_store
+  // Ancestor intercept update takes effect on child_ctx handle
   parent.set_inject(Inject::empty().require_meta::<Http>(HttpConfig::new().header("x-intercept", "anc-v1"))).unwrap();
   parent.await_active().await.unwrap();
-  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
   assert_eq!(crate::common::get_text(&http, "/fresh").await, "hit=2|ic=anc-v1");
   assert_eq!(hits.load(Ordering::SeqCst), 2);
 

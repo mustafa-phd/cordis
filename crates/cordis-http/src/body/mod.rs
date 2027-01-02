@@ -5,7 +5,6 @@ mod response;
 mod upgrade;
 
 pub use self::request::RequestBody;
-pub(crate) use self::response::CacheCaptureResult;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use self::response::StreamingTimingState;
 pub use self::response::{HttpResponse, ResponseBody};

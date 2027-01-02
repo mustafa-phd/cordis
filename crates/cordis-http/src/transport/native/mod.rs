@@ -4,13 +4,10 @@ mod fetch;
 mod pool;
 
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
-pub(super) use connect::{connect_tcp_addrs, filter_addrs_for_local_address};
-use errors::net_err;
+use errors::{TlsArg, net_err};
 use fetch::execute_fetch;
-pub(super) use pool::TcpSocketOptions;
-use pool::{AuthorityTargets, CustomDnsCacheMap, WorkerEnv};
+use pool::{AuthorityTargets, CustomDnsCacheMap, TcpSocketOptions, WorkerEnv};
 
-use super::proxy_wire::TlsArg;
 use super::trailer_wire::TrailerRegistry;
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::HttpResponse;
@@ -366,7 +363,6 @@ impl NtexHttpTransport {
       #[cfg(not(feature = "tls"))]
       let (tls, tls_digest, capture_tls_info) = {
         ensure!(!url.scheme().eq_ignore_ascii_case("https"), HttpError::config_error("HTTPS requests require the `tls` feature"));
-        ensure!(!init.proxy.as_ref().is_some_and(|p| p.is_https()), HttpError::config_error("HTTPS proxies require the `tls` feature"));
         ensure!(init.tls.is_none(), HttpError::config_error("custom TLS configuration requires the `tls` feature"));
         ((), None, false)
       };
@@ -380,12 +376,11 @@ impl NtexHttpTransport {
     let ((tx, rx), n) = (oneshot::channel(), workers.len());
     let slot = if n <= 1 {
       0
-    } else if init.proxy.is_none() && init.unix_socket.is_none() && url.host_str().is_none() {
+    } else if init.unix_socket.is_none() && url.host_str().is_none() {
       self.next_worker.fetch_add(1, Ordering::Relaxed) % n
     } else {
       let mut h = self.worker_hasher.build_hasher();
       init.unix_socket.as_deref().into_iter().for_each(|p| p.hash(&mut h));
-      init.proxy.as_ref().into_iter().for_each(|p| ((p.scheme(), p.port()).hash(&mut h), crate::hash_ascii_lower(p.host(), &mut h)).1);
       init.dns_resolver.as_ref().into_iter().for_each(|r| r.ptr_id().hash(&mut h));
       crate::hash_ascii_lower(url.scheme(), &mut h);
       url.host_str().into_iter().for_each(|host| crate::hash_ascii_lower(host, &mut h));

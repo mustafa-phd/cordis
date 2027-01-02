@@ -13,9 +13,8 @@ use cordis_core::Context;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use cordis_http::CompressionEncoding;
 use cordis_http::{
-  FetchFuture, FetchInit, HeaderPatch, HostPatternSet, Http, HttpConfig, HttpHeaders, HttpResponse, HttpTransport, ProxyConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig, classify_ipv4,
-  classify_ipv6, compute_backoff_delay, decode_percent_lenient, is_blocked_hostname, is_blocked_ip_for_policy, mime_type_for_path, parse_retry_after_at, resolve_retry_policy, resolve_url,
-  sanitize_header_value, sanitize_url,
+  FetchFuture, FetchInit, HeaderPatch, HostPatternSet, Http, HttpConfig, HttpHeaders, HttpResponse, HttpTransport, RetryBudgetConfig, RetryConfig, classify_ipv4, classify_ipv6, compute_backoff_delay,
+  decode_percent_lenient, is_blocked_hostname, is_blocked_ip_for_policy, mime_type_for_path, parse_retry_after_at, resolve_retry_policy, resolve_url, sanitize_header_value, sanitize_url,
 };
 use url::Url;
 
@@ -130,10 +129,7 @@ fn perf_bench_all() {
     }
   });
 
-  // 4. Proxy / HostPatternSet / no_proxy
-  let proxy_cfg = ProxyConfig::http("http://proxy.corp.example:8080")
-    .with_https_proxy("http://proxy.corp.example:8443")
-    .with_no_proxy("localhost,127.0.0.1,::1,.corp.internal,.svc.cluster.local,.example.org,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,metrics.internal:9090,api.staging.dev,cache.private");
+  // 4. HostPatternSet
   let acl_set = HostPatternSet::from_acl_patterns(&[
     "localhost".into(),
     "*.corp.internal".into(),
@@ -148,26 +144,11 @@ fn perf_bench_all() {
   ]);
   let url_miss = Url::parse("https://api.github.com/repos/rust-lang/rust").unwrap();
   let url_hit = Url::parse("https://payments.svc.cluster.local:8443/v1/charge").unwrap();
-  bench("proxy_host_pattern_miss", 500_000, || {
+  bench("host_pattern_miss", 500_000, || {
     black_box(acl_set.matches_url(black_box(&url_miss)));
   });
-  bench("proxy_host_pattern_hit", 500_000, || {
+  bench("host_pattern_hit", 500_000, || {
     black_box(acl_set.matches_url(black_box(&url_hit)));
-  });
-  bench("proxy_config_resolve_for", 100_000, || {
-    black_box(proxy_cfg.resolve_for(black_box(&url_miss))).ok();
-    black_box(proxy_cfg.resolve_for(black_box(&url_hit))).ok();
-  });
-  bench("proxy_from_url_with_auth", 50_000, || {
-    black_box(ResolvedProxy::from_url(black_box("http://alice:p%40ssw0rd@proxy.corp.example:8080"))).ok();
-  });
-  let auth_proxy = ResolvedProxy::from_url("http://alice:p%40ssw0rd@proxy.corp.example:8080").unwrap().with_headers([("Proxy-Region", "us-east"), ("X-Proxy-Tenant", "acme")]).unwrap();
-  bench("proxy_auth_digest_cached", 500_000, || {
-    black_box(black_box(&auth_proxy).auth_digest());
-  });
-  bench("proxy_arc_clone_and_pool_key", 500_000, || {
-    let cloned = black_box(&auth_proxy).clone();
-    black_box((cloned.scheme(), cloned.host(), cloned.port(), cloned.auth_digest(), cloned.has_custom_proxy_auth()));
   });
 
   // 5. Retry / Backoff / Retry-After
@@ -394,7 +375,7 @@ fn perf_bench_bytes_bridge() {
 #[test]
 #[ignore = "release performance benchmark harness"]
 fn perf_bench_h1_wire() {
-  use cordis_http::{NtexHttpTransport, NtexTransportConfig, RequestBody};
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
 
@@ -417,7 +398,7 @@ fn perf_bench_h1_wire() {
   fixed_resp.extend_from_slice(&fixed_body);
   let fixed_resp = Arc::new(fixed_resp);
 
-  let (tiny_port, fixed_port, proxy_port) = rt.block_on(async {
+  let (tiny_port, fixed_port) = rt.block_on(async {
     // 1. 1-byte chunked server
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p1 = l1.local_addr().unwrap().port();
@@ -454,31 +435,7 @@ fn perf_bench_h1_wire() {
       }
     });
 
-    // 3. HTTP forward proxy server that drains chunked request bodies and replies 200 OK
-    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let p3 = l3.local_addr().unwrap().port();
-    tokio::spawn(async move {
-      while let Ok((mut sock, _)) = l3.accept().await {
-        tokio::spawn(async move {
-          let mut raw = Vec::new();
-          let mut tmp = [0u8; 16384];
-          while let Ok(n) = sock.read(&mut tmp).await {
-            if n == 0 {
-              break;
-            }
-            raw.extend_from_slice(&tmp[..n]);
-            if raw.windows(5).any(|w| w == b"0\r\n\r\n") {
-              raw.clear();
-              if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
-                break;
-              }
-            }
-          }
-        });
-      }
-    });
-
-    (p1, p2, p3)
+    (p1, p2)
   });
 
   let ctx = Context::new();
@@ -521,20 +478,6 @@ fn perf_bench_h1_wire() {
   bench("h1_wire_64kib_fixed_keepalive_bypass", 500, || {
     let body = rt.block_on(async { http_no_tr.get(&fixed_url).send().await.unwrap().bytes().await.unwrap() });
     assert_eq!(body.len(), 64 * 1024);
-    black_box(body);
-  });
-
-  let ctx_p = Context::new();
-  let p_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let http_p = Http::register_with_transport(&ctx_p, HttpConfig::new().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))), p_transport).unwrap();
-  let proxy_target = "http://origin.example.test/upload";
-
-  bench("h1_wire_proxy_chunked_1byte_write", 10, || {
-    let body = rt.block_on(async {
-      let chunks = (0..4096).map(|_| Ok::<_, cordis_http::HttpError>(bytes::Bytes::from_static(b"a")));
-      http_p.post(proxy_target).body(RequestBody::stream(Box::pin(futures_util::stream::iter(chunks)), None)).send().await.unwrap().text().await.unwrap()
-    });
-    assert_eq!(body, "ok");
     black_box(body);
   });
 
@@ -1147,144 +1090,5 @@ fn perf_bench_fastmap_and_retry_budget() {
     idx = idx.wrapping_add(1);
     let resp = rt.block_on(http_budget.get(black_box(u)).send());
     black_box(resp).ok();
-  });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-#[ignore = "release performance benchmark harness"]
-fn perf_bench_multipart_file() {
-  use cordis_http::{Form, Part, RequestBody};
-  use futures_util::StreamExt;
-
-  println!("=== cordis-http Multipart Part::file Streaming Benchmarks ===");
-  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-  struct TempDirGuard(std::path::PathBuf);
-  impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-      let _ = std::fs::remove_dir_all(&self.0);
-    }
-  }
-  let dir = TempDirGuard(std::env::temp_dir().join(format!("cordis-http-multipart-bench-{}", std::process::id())));
-  let _ = std::fs::create_dir_all(&dir.0);
-
-  let cases: &[(&str, usize, u32)] = &[("4kib", 4 * 1024, 2_000), ("64kib", 64 * 1024, 1_000), ("1mib", 1024 * 1024, 200)];
-  for &(label, size, iters) in cases {
-    let path = dir.0.join(format!("payload-{label}.bin"));
-    let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-    std::fs::write(&path, &data).unwrap();
-
-    bench(&format!("multipart_part_file_stream_{label}"), iters, || {
-      let total = rt.block_on(async {
-        let part = Part::file(&path).await.unwrap();
-        let body = Form::with_boundary("bench-boundary").unwrap().part("file", part).into_body();
-        let expected = body.content_length().unwrap();
-        let mut stream = match body {
-          RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
-          _ => unreachable!(),
-        };
-        let mut n = 0u64;
-        while let Some(chunk) = stream.next().await {
-          n += chunk.unwrap().len() as u64;
-        }
-        assert_eq!(n, expected);
-        n
-      });
-      black_box(total);
-    });
-    let _ = std::fs::remove_file(&path);
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-#[ignore = "release performance benchmark harness"]
-fn perf_bench_cache() {
-  use cordis_http::{CacheConfig, CacheMode, MemoryCacheStore};
-  use std::sync::Barrier;
-  use std::thread;
-  use std::time::Instant;
-
-  println!("=== cordis-http Cache Pipeline Benchmarks ===");
-
-  struct CacheableTransport;
-  impl HttpTransport for CacheableTransport {
-    fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
-      Box::pin(async move {
-        Ok(
-          HttpResponse::new(200, "OK", "cached-response-payload-0123456789abcdef")
-            .with_header("cache-control", "public, max-age=3600")
-            .with_header("etag", "\"v1-bench\"")
-            .with_header("vary", "Accept-Encoding")
-            .with_url(url.as_str()),
-        )
-      })
-    }
-  }
-
-  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-  let ctx = Context::new();
-  let store = Arc::new(MemoryCacheStore::new());
-  let cfg = HttpConfig::new().base_url("https://cache.example.com").header("accept-encoding", "gzip").header("x-tenant", "bench").cache(CacheConfig::new().max_entries(4096)).cache_store(store);
-  let http = Http::register_with_transport(&ctx, cfg, Arc::new(CacheableTransport)).unwrap();
-
-  // Warm 64 distinct URLs
-  let urls: Vec<String> = (0..64).map(|i| format!("/v1/items/{i:02}")).collect();
-  rt.block_on(async {
-    for u in &urls {
-      let r = http.get(u).send().await.unwrap();
-      assert_eq!(r.status, 200);
-    }
-  });
-
-  // 1. Single-threaded fresh cache hit
-  let mut idx = 0usize;
-  bench("cache_hit_1t", 50_000, || {
-    let u = &urls[idx & 63];
-    idx = idx.wrapping_add(1);
-    let resp = rt.block_on(http.get(black_box(u)).send()).unwrap();
-    black_box(resp.status);
-  });
-
-  // 2. 8-thread concurrent fresh cache hits across 64 distinct URLs
-  let threads = 8usize;
-  let per_thread = 25_000usize;
-  let barrier = Arc::new(Barrier::new(threads));
-  let t0 = Instant::now();
-  thread::scope(|s| {
-    for tid in 0..threads {
-      let b = Arc::clone(&barrier);
-      let client = http.clone();
-      let urls = urls.clone();
-      s.spawn(move || {
-        let local_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        b.wait();
-        local_rt.block_on(async {
-          for i in 0..per_thread {
-            let u = &urls[(tid * 8 + i) & 63];
-            let resp = client.get(black_box(u)).send().await.unwrap();
-            black_box(resp.status);
-          }
-        });
-      });
-    }
-  });
-  let mt_el = t0.elapsed();
-  let mt_total = (threads * per_thread) as f64;
-  println!("  cache_hit_8t_64_urls                     {:>7.1} ns/op ({:>6.2} Mops/s aggregate)", mt_el.as_nanos() as f64 / mt_total, (mt_total / mt_el.as_secs_f64()) / 1e6);
-
-  // 3. Single-threaded cache miss (OnlyIfCached -> 504)
-  bench("cache_miss_only_if_cached", 50_000, || {
-    let resp = rt.block_on(http.get(black_box("/v1/missing")).cache_mode(CacheMode::OnlyIfCached).send());
-    black_box(resp).ok();
-  });
-
-  // 4. Single-threaded cache insert (Reload -> store.put)
-  let mut ins_idx = 0usize;
-  bench("cache_insert_reload", 20_000, || {
-    let u = &urls[ins_idx & 63];
-    ins_idx = ins_idx.wrapping_add(1);
-    let resp = rt.block_on(http.get(black_box(u)).cache_mode(CacheMode::Reload).send()).unwrap();
-    black_box(resp.status);
   });
 }

@@ -1,10 +1,35 @@
-use super::super::proxy_wire::WireTypedError;
 use crate::error::{HttpError, HttpErrorCode};
 use crate::security::{SSRF_BLOCKED_PREFIX, SsrfError};
+use ntex::Error as NtexError;
 use ntex::client::error::{ClientError, ConnectError as ClientConnectError};
+use ntex::connect::ConnectError;
 use ntex::error::ErrorDiagnostic;
 use ntex::http::error::{DecodeError, PayloadError};
-use std::io;
+use std::{borrow::Cow, fmt, io};
+
+#[cfg(feature = "tls")]
+pub(super) type TlsArg = std::sync::Arc<rustls::ClientConfig>;
+#[cfg(not(feature = "tls"))]
+pub(super) type TlsArg = ();
+
+#[derive(Debug)]
+pub(super) struct WireTypedError {
+  pub(super) code: HttpErrorCode,
+  pub(super) msg: Cow<'static, str>,
+}
+impl fmt::Display for WireTypedError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.msg)
+  }
+}
+impl std::error::Error for WireTypedError {}
+
+pub(super) fn typed_conn_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> NtexError<ConnectError> {
+  ConnectError::Io(io::Error::new(kind, WireTypedError { code, msg: msg.into() })).into()
+}
+pub(super) fn conn_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> NtexError<ConnectError> {
+  ConnectError::Io(io::Error::new(kind, msg)).into()
+}
 
 pub(super) fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
   HttpError::network(m, u, r, None)
@@ -63,19 +88,17 @@ pub(super) fn classify_io_error(io_e: &io::Error, method: &str, url: &str, timeo
   }
   net_err(method, url, io_e.to_string())
 }
-pub(super) fn classify_dns_error(err: HttpError, method: &str, url: &str, proxy: bool) -> HttpError {
+pub(super) fn classify_dns_error(err: HttpError, method: &str, url: &str) -> HttpError {
   match err.code() {
-    None | Some(HttpErrorCode::DnsError) => coded_err(HttpErrorCode::DnsError, method, url, if proxy { format!("proxy {}", err.message()) } else { err.message().to_owned() }),
+    None | Some(HttpErrorCode::DnsError) => coded_err(HttpErrorCode::DnsError, method, url, err.message().to_owned()),
     Some(_) => err,
   }
 }
-pub(super) fn classify_ssrf_error(err: &SsrfError, method: &str, url: &str, proxy: bool) -> HttpError {
+pub(super) fn classify_ssrf_error(err: &SsrfError, method: &str, url: &str) -> HttpError {
   let reason = err.sanitized_reason();
   match err {
-    SsrfError::DnsResolutionFailed { .. } => coded_err(HttpErrorCode::DnsError, method, url, if proxy { format!("proxy {reason}") } else { reason }),
-    SsrfError::InvalidUrl | SsrfError::BlockedHostname { .. } | SsrfError::BlockedIp { .. } => {
-      HttpError::policy_denied(if proxy { format!("{SSRF_BLOCKED_PREFIX} proxy {reason}") } else { format!("{SSRF_BLOCKED_PREFIX} {reason}") })
-    }
+    SsrfError::DnsResolutionFailed { .. } => coded_err(HttpErrorCode::DnsError, method, url, reason),
+    SsrfError::InvalidUrl | SsrfError::BlockedHostname { .. } | SsrfError::BlockedIp { .. } => HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {reason}")),
   }
 }
 pub(super) fn classify_client_error(err: &ClientError, method: &str, url: &str, req_timeout: Option<u64>, connect_timeout: Option<u64>) -> HttpError {
