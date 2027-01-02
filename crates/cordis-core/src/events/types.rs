@@ -56,84 +56,14 @@ const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-const EVENT_TLS_SLOTS: usize = 16;
-pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
-
-#[inline(always)]
-pub(super) fn event_tls_idx(bus_id: u64, topic_hash: u64) -> usize {
-  ((topic_hash ^ bus_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 6) as usize & (EVENT_TLS_SLOTS - 1)
-}
-#[repr(align(64))]
-pub(super) struct EventTlsLease {
-  pub(super) snap: Arc<super::store::HookSnap>,
-}
-impl std::ops::Deref for EventTlsLease {
-  type Target = super::store::HookSnap;
-  #[inline(always)]
-  fn deref(&self) -> &Self::Target {
-    &self.snap
-  }
-}
-pub(super) struct EventTlsSlot {
-  pub(super) bus_id: Cell<u64>,
-  pub(super) ver: Cell<u64>,
-  pub(super) topic_hash: Cell<u64>,
-  pub(super) lease: Cell<Option<std::sync::Weak<EventTlsLease>>>,
-}
-impl EventTlsSlot {
-  const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), topic_hash: Cell::new(0), lease: Cell::new(None) }
-  }
-  #[inline(always)]
-  pub(super) fn upgrade(&self) -> Option<Arc<EventTlsLease>> {
-    let w = self.lease.take()?;
-    let hit = w.upgrade();
-    if hit.is_some() {
-      self.lease.set(Some(w));
-    }
-    hit
-  }
-  #[inline(always)]
-  pub(super) fn set(&self, bus_id: u64, ver: u64, topic_hash: u64, lease: std::sync::Weak<EventTlsLease>) {
-    self.bus_id.set(bus_id);
-    self.ver.set(ver);
-    self.topic_hash.set(topic_hash);
-    self.lease.set(Some(lease));
-  }
-  #[inline(always)]
-  pub(super) fn clear(&self) {
-    self.ver.set(0);
-    self.lease.set(None);
-  }
-}
-
 #[inline(always)]
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
-pub(super) struct EventTlsState {
-  pub(super) depth: Cell<u16>,
-  lease_shard: Cell<usize>,
-  pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
-}
-impl EventTlsState {
-  const fn empty() -> Self {
-    Self { depth: Cell::new(0), lease_shard: Cell::new(usize::MAX), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
-  }
-  #[inline]
-  pub(super) fn lease_shard(&self) -> usize {
-    let s = self.lease_shard.get();
-    if s != usize::MAX {
-      return s;
-    }
-    let next = crate::context::next_lease_shard();
-    self.lease_shard.set(next);
-    next
-  }
-}
 thread_local! {
-  pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
+  static SYNC_DEPTH: Cell<u16> = const { Cell::new(0) };
 }
+#[must_use]
 struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
   #[inline(always)]
@@ -141,60 +71,50 @@ impl Drop for ResetDepth<'_> {
     self.0.set(self.1);
   }
 }
+#[must_use]
 pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    EVENT_TLS
-      .try_with(|tls| {
-        let d = tls.depth.get();
-        if d >= MAX_SYNC_EMIT_DEPTH {
-          return None;
-        }
-        tls.depth.set(d.wrapping_add(1));
-        Some(Self(d))
-      })
-      .unwrap_or_else(|_| Some(Self(0)))
-  }
-  #[cold]
-  #[inline(never)]
-  fn with_fallback_tls<R>(f: impl FnOnce(&EventTlsState) -> R) -> R {
-    let fallback = Box::new(EventTlsState::empty());
-    f(&fallback)
-  }
-  #[inline(always)]
-  pub(super) fn with_tls_depth<R>(f: impl FnOnce(&EventTlsState) -> R, on_limit: impl FnOnce() -> R) -> R {
-    if EVENT_TLS.try_with(|_| ()).is_err() {
-      return Self::with_fallback_tls(f);
-    }
-    EVENT_TLS.with(|tls| {
-      let d = tls.depth.get();
+    SYNC_DEPTH.with(|depth| {
+      let d = depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
-        return on_limit();
+        return None;
       }
-      tls.depth.set(d.wrapping_add(1));
-      let _reset = ResetDepth(&tls.depth, d);
-      f(tls)
+      depth.set(d.wrapping_add(1));
+      Some(Self(d))
     })
   }
   #[inline(always)]
-  fn with_depth_err<R, E>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, E>, on_limit: impl FnOnce(), map_err: fn(AggregateError) -> E) -> Result<R, E> {
+  pub(super) fn with_tls_depth<R>(f: impl FnOnce() -> R, on_limit: impl FnOnce() -> R) -> R {
+    SYNC_DEPTH.with(|depth| {
+      let d = depth.get();
+      if d >= MAX_SYNC_EMIT_DEPTH {
+        return on_limit();
+      }
+      depth.set(d.wrapping_add(1));
+      let _reset = ResetDepth(depth, d);
+      f()
+    })
+  }
+  #[inline(always)]
+  fn with_depth_err<R, E>(name: &'static str, f: impl FnOnce() -> Result<R, E>, on_limit: impl FnOnce(), map_err: fn(AggregateError) -> E) -> Result<R, E> {
     Self::with_tls_depth(f, || {
       on_limit();
       Err(map_err(EventBus::make_agg_err(name, vec![Self::depth_err(name)])))
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce() -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
     Self::with_depth_err(name, f, on_limit, std::convert::identity)
   }
   #[inline(always)]
-  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce() -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
     Self::with_depth_err(name, f, on_limit, Box::new)
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    EVENT_TLS.try_with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH).unwrap_or(false)
+    SYNC_DEPTH.with(|depth| depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -206,7 +126,7 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = EVENT_TLS.try_with(|tls| tls.depth.set(prev));
+    SYNC_DEPTH.with(|depth| depth.set(prev));
   }
 }
 
@@ -250,10 +170,11 @@ pub(super) fn scope_tag_matches((depth, leaf): ScopeTag, target: &[u64]) -> bool
 #[derive(Clone)]
 pub(super) enum FastSlice<F> {
   One(F),
+  Two([F; 2]),
   Many(Arc<[F]>),
 }
 impl<F> FastSlice<F> {
-  impl_ctx_fwd!(priv_inline: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Many(s) => s };);
+  impl_ctx_fwd!(priv_inline: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Two(pair) => pair.as_slice(), Self::Many(s) => s };);
 }
 pub(super) enum FastSync<P: 'static> {
   One(TypedSyncEmit<P>),
@@ -385,6 +306,7 @@ pub(super) fn obs_call(obs: &ListenerObserverHook, f: impl FnOnce(&dyn EventList
 }
 
 type TraceSpanInner = (Option<Arc<ListenerObserverHook>>, Arc<HookEntry>, &'static str);
+#[must_use]
 pub(super) struct TraceSpan(TraceTimer, Option<TraceSpanInner>);
 impl TraceSpan {
   #[inline]
@@ -738,9 +660,16 @@ impl TracerState {
       && let Some(old) = self.dropped_log.pop_front()
     {
       let parent_scope = old.scope.parent();
-      if !self.bump_overflow((old.epoch, old.scope, Some(old.emitter)), 1) && !self.bump_overflow((old.epoch, parent_scope.clone(), None), 1) {
-        let evicted = self.overflow_order.pop_front().and_then(|k| self.overflow.remove(&k)).unwrap_or(0);
-        self.bump_overflow((old.epoch, parent_scope, None), evicted.saturating_add(1));
+      if !self.bump_overflow((old.epoch, old.scope, Some(old.emitter)), 1) {
+        let incoming = (old.epoch, parent_scope, None);
+        while !self.bump_overflow(incoming.clone(), 1) {
+          let Some(k) = self.overflow_order.pop_front() else { break };
+          let Some(evicted) = self.overflow.remove(&k) else { continue };
+          let ev_key = (k.0, k.1.parent(), None);
+          if ev_key != k {
+            _ = self.bump_overflow(ev_key, evicted);
+          }
+        }
       }
     }
     self.dropped_log.push_back(DroppedTrace { seq, epoch, scope, emitter });

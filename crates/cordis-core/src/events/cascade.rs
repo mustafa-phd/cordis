@@ -109,7 +109,7 @@ pub(crate) fn run_cascade<
 }
 
 struct FastCascadeChain<P: 'static, O: 'static, F> {
-  lease: Arc<EventTlsLease>,
+  snap: Arc<HookSnap>,
   payload: Arc<P>,
   scope: Option<Box<Scope>>,
   name: &'static str,
@@ -128,27 +128,27 @@ impl<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFutur
     if (self.called.fetch_or(bit, Ordering::Relaxed) & bit) != 0 {
       return cascade_dup_err(self.name);
     }
-    let Some(fast) = self.lease.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
+    let Some(fast) = self.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
       return self.call_inner();
     };
     let slice = fast.as_slice();
     let len = slice.len();
     for cur in start_idx..len {
       if let Some(sc) = self.scope.as_ref()
-        && !scope_tag_matches(self.lease.snap.scopes()[cur], &sc.0)
+        && !scope_tag_matches(self.snap.scopes()[cur], &sc.0)
       {
         continue;
       }
-      if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !self.lease.snap.entries[cur].allows_payload(self.payload.as_ref()) {
+      if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !self.snap.entries[cur].allows_payload(self.payload.as_ref()) {
         continue;
       }
-      if !self.lease.snap.entries[cur].is_alive() {
+      if !self.snap.entries[cur].is_alive() {
         continue;
       }
       let next_idx = cur + 1;
       let st = Arc::clone(self);
       let next: AsyncNext<O> = if next_idx >= len { Arc::new(move || st.call_inner()) } else { Arc::new(move || st.step(next_idx)) };
-      return catch_sync(self.name, || Ok((slice[cur])(Arc::clone(&self.payload), next))).unwrap_or_else(|e| Box::pin(ready(Err(e))));
+      return (slice[cur])(Arc::clone(&self.payload), next);
     }
     self.call_inner()
   }
@@ -160,13 +160,28 @@ enum CascadeFut<'a, In, O> {
   Slow(BoxFuture<'a, Result<O, CoreError>>),
 }
 
+#[derive(PartialEq, Eq)]
+struct PanicFingerprint {
+  addr: usize,
+  type_id: TypeId,
+  msg: Option<String>,
+}
+fn panic_fingerprint(p: &Box<dyn std::any::Any + Send>) -> PanicFingerprint {
+  let any_ref: &(dyn std::any::Any + Send) = p.as_ref();
+  PanicFingerprint {
+    addr: (any_ref as *const (dyn std::any::Any + Send) as *const ()).addr(),
+    type_id: any_ref.type_id(),
+    msg: any_ref.downcast_ref::<&str>().copied().map(str::to_owned).or_else(|| any_ref.downcast_ref::<String>().cloned()),
+  }
+}
+
 struct CascadeTraceState {
   called: Vec<(Arc<HookEntry>, Option<ListenerTrace>)>,
   skipped: Vec<(SkippedListener, IdPath)>,
   reached: usize,
   stopped_by: Option<u64>,
   had_error: bool,
-  child_unwinding: bool,
+  unwinding_panic: Option<PanicFingerprint>,
 }
 struct TrackedNextFut<O> {
   nf: Arc<AtomicBool>,
@@ -197,7 +212,7 @@ impl<O> std::future::Future for TrackedNextFut<O> {
 impl<O> Drop for TrackedNextFut<O> {
   fn drop(&mut self) {
     if !(self.poll_unwinding && std::thread::panicking()) {
-      lock(&self.st).child_unwinding = false;
+      lock(&self.st).unwinding_panic = None;
     }
   }
 }
@@ -244,72 +259,59 @@ impl Context {
             };
             let bus = &self.inner.root.events;
             let nh = const { hash_str_const(E::NAME) };
-            let shard = &bus.shards[const { EventBus::shard_idx(hash_str_const(E::NAME)) }];
+            let shard_idx = const { EventBus::shard_idx(hash_str_const(E::NAME)) };
+            let shard = &bus.shards[shard_idx];
             let scope = &self.inner.scope;
-            let next_st = match EVENT_TLS.try_with(|tls| bus.try_fast_lease_tls::<E>(tls, shard, nh)).unwrap_or(Err(())) {
-              Ok(Some(lease)) => {
-                if let Some(fast) = lease.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()) {
-                  match fast {
-                    FastSlice::One(f) => {
-                      if !EventBus::fast_entry_eligible(&lease.snap, &shard.dispose_epoch, lease.snap.all_unscoped(), &scope.0, lease.snap.dispose_epoch(), 0, payload.as_ref()) {
-                        CascadeFut::Slow(Box::pin(catch_async_res(E::NAME, inner)))
-                      } else {
-                        match catch_sync(E::NAME, || Ok(f(payload, terminal_next(E::NAME, inner)))) {
-                          Ok(fut) => CascadeFut::Fast(E::NAME, fut),
-                          Err(e) => return std::task::Poll::Ready(Err(e)),
-                        }
-                      }
-                    }
-                    FastSlice::Many(slice) => {
-                      let slice = slice.as_ref();
-                      if slice.len() <= 64 {
-                        let all_unscoped = lease.snap.all_unscoped();
-                        let snap_ep = lease.snap.dispose_epoch();
-                        let first_idx = if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.snap.dispose_epoch {
-                          Some(0)
-                        } else {
-                          let target_scope: &[u64] = &scope.0;
-                          (0..slice.len()).find(|&i| EventBus::fast_entry_eligible(&lease.snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()))
-                        };
-                        let Some(i0) = first_idx else {
-                          st = CascadeFut::Slow(Box::pin(catch_async_res(E::NAME, inner)));
-                          continue;
-                        };
-                        let next_idx = i0 + 1;
-                        if next_idx >= slice.len() {
-                          match catch_sync(E::NAME, || Ok((slice[i0])(payload, terminal_next(E::NAME, inner)))) {
-                            Ok(fut) => CascadeFut::Fast(E::NAME, fut),
-                            Err(e) => return std::task::Poll::Ready(Err(e)),
-                          }
-                        } else {
-                          let f0 = Arc::clone(&slice[i0]);
-                          let p0 = Arc::clone(&payload);
-                          let chain = Arc::new(FastCascadeChain {
-                            lease,
-                            payload,
-                            scope: (!all_unscoped).then(|| Box::new(scope.clone())),
-                            name: E::NAME,
-                            inner: Mutex::new(Some(inner)),
-                            called: std::sync::atomic::AtomicU64::new(0),
-                            _out: std::marker::PhantomData,
-                          });
-                          let next: AsyncNext<E::Output> = Arc::new(move || chain.step(next_idx));
-                          match catch_sync(E::NAME, || Ok(f0(p0, next))) {
-                            Ok(fut) => CascadeFut::Fast(E::NAME, fut),
-                            Err(e) => return std::task::Poll::Ready(Err(e)),
-                          }
-                        }
-                      } else {
-                        CascadeFut::Slow(self.cascade_async_fallback::<E, F>(payload, inner))
-                      }
-                    }
-                  }
-                } else {
-                  CascadeFut::Slow(self.cascade_async_fallback::<E, F>(payload, inner))
-                }
+            let mut input = Some((payload, inner));
+            let next_st = match bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
+              let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
+              let slice = fast.as_slice();
+              if slice.len() > 64 {
+                return Err(());
               }
-              Ok(None) => CascadeFut::Slow(Box::pin(catch_async_res(E::NAME, inner))),
-              Err(()) => CascadeFut::Slow(self.cascade_async_fallback::<E, F>(payload, inner)),
+              let (payload, inner) = input.take().ok_or(())?;
+              let all_unscoped = snap.all_unscoped();
+              let snap_ep = snap.dispose_epoch();
+              let first_idx = if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+                Some(0)
+              } else {
+                let target_scope: &[u64] = &scope.0;
+                (0..slice.len()).find(|&i| EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()))
+              };
+              let Some(i0) = first_idx else {
+                return Ok(catch_sync(E::NAME, || Ok(inner())));
+              };
+              let next_idx = i0 + 1;
+              if next_idx >= slice.len() {
+                Ok(Ok((slice[i0])(payload, terminal_next(E::NAME, inner))))
+              } else {
+                let p0 = Arc::clone(&payload);
+                let chain = Arc::new(FastCascadeChain {
+                  snap: Arc::clone(snap),
+                  payload,
+                  scope: (!all_unscoped).then(|| Box::new(scope.clone())),
+                  name: E::NAME,
+                  inner: Mutex::new(Some(inner)),
+                  called: std::sync::atomic::AtomicU64::new(0),
+                  _out: std::marker::PhantomData,
+                });
+                let next: AsyncNext<E::Output> = Arc::new(move || chain.step(next_idx));
+                Ok(Ok((slice[i0])(p0, next)))
+              }
+            }) {
+              Ok(Some(Ok(fut))) => CascadeFut::Fast(E::NAME, fut),
+              Ok(Some(Err(e))) => return std::task::Poll::Ready(Err(e)),
+              Ok(None) => match input.take() {
+                Some((_, inner)) => match catch_sync(E::NAME, || Ok(inner())) {
+                  Ok(fut) => CascadeFut::Fast(E::NAME, fut),
+                  Err(e) => return std::task::Poll::Ready(Err(e)),
+                },
+                None => return std::task::Poll::Ready(Err(CoreError::custom(format!("{} cascade polled after completion", E::NAME)))),
+              },
+              Err(()) => match input.take() {
+                Some((payload, inner)) => CascadeFut::Slow(self.cascade_async_fallback::<E, F>(payload, inner)),
+                None => return std::task::Poll::Ready(Err(CoreError::custom(format!("{} cascade polled after completion", E::NAME)))),
+              },
             };
             st = next_st;
           }
@@ -361,7 +363,7 @@ impl Context {
       });
       let trace_st = TRACED.then(|| {
         (
-          Arc::new(Mutex::new(CascadeTraceState { called: Vec::with_capacity(layers_arc.len()), skipped: Vec::new(), reached: 0, stopped_by: None, had_error: false, child_unwinding: false })),
+          Arc::new(Mutex::new(CascadeTraceState { called: Vec::with_capacity(layers_arc.len()), skipped: Vec::new(), reached: 0, stopped_by: None, had_error: false, unwinding_panic: None })),
           acc.observer.clone(),
         )
       });
@@ -375,10 +377,11 @@ impl Context {
             match AssertUnwindSafe(fut).catch_unwind().await {
               Ok(res) => res,
               Err(p) => {
+                let fp = panic_fingerprint(&p);
                 {
                   let mut s = lock(&st_inner);
                   s.had_error = true;
-                  s.child_unwinding = true;
+                  s.unwinding_panic = Some(fp);
                 }
                 std::panic::resume_unwind(p);
               }
@@ -425,21 +428,22 @@ impl Context {
                 Box::pin(async move {
                   let res = match AssertUnwindSafe(fut).catch_unwind().await {
                     Ok(res) => {
-                      lock(&st_fut).child_unwinding = false;
+                      lock(&st_fut).unwinding_panic = None;
                       res
                     }
                     Err(p) => {
-                      let already = lock(&st_fut).child_unwinding;
+                      let fp = panic_fingerprint(&p);
+                      let already = lock(&st_fut).unwinding_panic.as_ref() == Some(&fp);
                       if already {
                         lock(&st_fut).called[slot_idx].1 = Some(span.finish(false, None));
                         std::panic::resume_unwind(p);
                       }
-                      let msg = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str)).unwrap_or("non-string panic payload").to_owned();
+                      let msg = fp.msg.clone().unwrap_or_else(|| "non-string panic payload".to_owned());
                       let err_str = CoreError::from_panic(Box::new(msg), E::NAME).to_string();
                       {
                         let mut s = lock(&st_fut);
                         s.had_error = true;
-                        s.child_unwinding = true;
+                        s.unwinding_panic = Some(fp);
                         s.called[slot_idx].1 = Some(span.finish(false, Some(err_str)));
                       }
                       std::panic::resume_unwind(p);

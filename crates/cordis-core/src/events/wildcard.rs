@@ -144,7 +144,78 @@ const fn wild_seg_shard(delim: u8, h: u64) -> usize {
 }
 
 type WildPat = (u8, Arc<[WildcardSeg]>, Arc<str>, Arc<[Arc<HookEntry>]>);
-type WildSegMap = SingleOrMap<Arc<str>, Arc<[WildPat]>>;
+#[derive(Clone)]
+enum WildSegMap {
+  Small(Vec<(u64, Arc<str>, Arc<[WildPat]>)>),
+  Large(FastMap<Arc<str>, Arc<[WildPat]>>),
+}
+impl Default for WildSegMap {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+impl WildSegMap {
+  const MAX_SMALL: usize = 16;
+  #[inline]
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Small(v) => v.is_empty(),
+      Self::Large(m) => m.is_empty(),
+    }
+  }
+  #[inline]
+  fn get(&self, key: &str, h: u64) -> Option<&Arc<[WildPat]>> {
+    match self {
+      Self::Small(v) => v.iter().find(|(kh, k, _)| *kh == h && k.as_ref() == key).map(|(_, _, p)| p),
+      Self::Large(m) => m.get(key),
+    }
+  }
+  fn any_pat(&self, mut f: impl FnMut(&WildPat) -> bool) -> bool {
+    match self {
+      Self::Small(v) => v.iter().any(|(_, _, pats)| pats.iter().any(&mut f)),
+      Self::Large(m) => m.values().any(|pats| pats.iter().any(&mut f)),
+    }
+  }
+  fn upsert(&mut self, h: u64, key: Arc<str>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, es: Arc<[Arc<HookEntry>]>) -> isize {
+    match self {
+      Self::Small(v) => {
+        if let Some((_, _, slot)) = v.iter_mut().find(|(kh, k, _)| *kh == h && k.as_ref() == key.as_ref()) {
+          return update_wild_pat_slot(slot, delim, segments, pattern, es);
+        }
+        v.push((h, key, Arc::from([(delim, Arc::clone(segments), Arc::clone(pattern), es)])));
+        if v.len() > Self::MAX_SMALL {
+          let mut m = FastMap::with_capacity_and_hasher(v.len() * 2, Default::default());
+          for (_, k, p) in std::mem::take(v) {
+            m.insert(k, p);
+          }
+          *self = Self::Large(m);
+        }
+        1
+      }
+      Self::Large(m) => match m.get_mut(key.as_ref()) {
+        Some(slot) => update_wild_pat_slot(slot, delim, segments, pattern, es),
+        None => (m.insert(key, Arc::from([(delim, Arc::clone(segments), Arc::clone(pattern), es)])), 1).1,
+      },
+    }
+  }
+  fn remove_pat(&mut self, h: u64, key: &str, delim: u8, segments: &[WildcardSeg]) -> isize {
+    match self {
+      Self::Small(v) => {
+        let Some(pos) = v.iter().position(|(kh, k, _)| *kh == h && k.as_ref() == key) else { return 0 };
+        match remove_from_wild_pats(&v[pos].2, delim, segments) {
+          Some(Some(arc)) => (v[pos].2 = arc, -1).1,
+          Some(None) => (v.swap_remove(pos), -1).1,
+          None => 0,
+        }
+      }
+      Self::Large(m) => match m.get(key).and_then(|cur| remove_from_wild_pats(cur, delim, segments)) {
+        Some(Some(arc)) => (m.insert(Arc::from(key), arc), -1).1,
+        Some(None) => (m.remove(key), -1).1,
+        None => 0,
+      },
+    }
+  }
+}
 struct WildSlice(Arc<[Arc<HookEntry>]>);
 
 enum WildIndexKind {
@@ -182,16 +253,10 @@ fn update_wild_pat_slot(slot: &mut Arc<[WildPat]>, delim: u8, segments: &Arc<[Wi
   isize::from(added)
 }
 fn update_wild_seg_map(map: &mut WildSegMap, key: Arc<str>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>) -> isize {
+  let h = hash_str_const(key.as_ref());
   match entries {
-    Some(es) => match map.get_mut(key.as_ref()) {
-      Some(slot) => update_wild_pat_slot(slot, delim, segments, pattern, es),
-      None => (map.insert(key, Arc::from([(delim, Arc::clone(segments), Arc::clone(pattern), es)])), 1).1,
-    },
-    None => match map.get(key.as_ref()).and_then(|cur| remove_from_wild_pats(cur, delim, segments)) {
-      Some(Some(arc)) => (map.insert(key, arc), -1).1,
-      Some(None) => (map.remove(key.as_ref()), -1).1,
-      None => 0,
-    },
+    Some(es) => map.upsert(h, key, delim, segments, pattern, es),
+    None => map.remove_pat(h, key.as_ref(), delim, segments),
   }
 }
 
@@ -354,7 +419,7 @@ impl WildcardRegistry {
       WildcardKey::Delimited { delim, segments, .. } => {
         let find_in = |pats: &[WildPat]| pats.iter().find(|p| p.0 == *delim && p.1.as_ref() == segments.as_ref()).map(|p| Arc::clone(&p.3));
         match classify_wild(*delim, segments) {
-          WildIndexKind::Prefix(si, ref lit) => self.prefix_maps[si].load().as_deref().and_then(|m| m.get(lit.as_ref())).and_then(|v| find_in(v)),
+          WildIndexKind::Prefix(si, ref lit) => self.prefix_maps[si].load().as_deref().and_then(|m| m.get(lit.as_ref(), hash_str_const(lit.as_ref()))).and_then(|v| find_in(v)),
           WildIndexKind::Other(di) => self.other_pats[di].load().as_deref().and_then(|v| find_in(v)),
         }
       }
@@ -372,7 +437,7 @@ impl WildcardRegistry {
     while pm != 0 {
       let si = pm.trailing_zeros() as usize;
       pm &= pm - 1;
-      if self.prefix_maps[si].load().as_deref().is_some_and(|m| m.values().any(|pats| pats.iter().any(|p| !p.3.is_empty() && f(&p.2, &p.3)))) {
+      if self.prefix_maps[si].load().as_deref().is_some_and(|m| m.any_pat(|p| !p.3.is_empty() && f(&p.2, &p.3))) {
         return true;
       }
     }
@@ -416,8 +481,9 @@ impl WildcardRegistry {
       let ch = delim as char;
       let seg0 = name.split_once(ch).map_or(name, |(s, _)| s);
       if !seg0.is_empty() {
-        let si = wild_seg_shard(delim, hash_str_const(seg0));
-        if (prefix_mask & (1u64 << si)) != 0 && self.prefix_maps[si].load().as_deref().and_then(|m| m.get(seg0)).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+        let h0 = hash_str_const(seg0);
+        let si = wild_seg_shard(delim, h0);
+        if (prefix_mask & (1u64 << si)) != 0 && self.prefix_maps[si].load().as_deref().and_then(|m| m.get(seg0, h0)).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
           return;
         }
       }
@@ -468,7 +534,7 @@ impl WildcardRegistry {
       }
       let WildcardState { buckets, dirty_keys, prefix_mask, other_mask, pattern_count, other } = &mut *st;
       let mut dirty_other = 0u8;
-      let mut dirty_prefix: FastMap<usize, WildSegMap> = FastMap::default();
+      let mut dirty_prefix: SingleOrMap<usize, WildSegMap> = SingleOrMap::Empty;
       drain_keys(dirty_keys, |wk| {
         let bucket = buckets.get(&wk).map(|b| &b.1).filter(|b| !b.is_empty());
         match &wk {
@@ -478,8 +544,10 @@ impl WildcardRegistry {
             let entries = bucket.map(TopicBuckets::flatten);
             let delta = match classify_wild(*delim, segments) {
               WildIndexKind::Prefix(si, lit) => {
-                let map = dirty_prefix.entry(si).or_insert_with(|| self.prefix_maps[si].load().as_deref().cloned().unwrap_or_default());
-                update_wild_seg_map(map, lit, *delim, segments, pattern, entries)
+                if dirty_prefix.get(&si).is_none() {
+                  dirty_prefix.insert(si, self.prefix_maps[si].load().as_deref().cloned().unwrap_or_default());
+                }
+                dirty_prefix.get_mut(&si).map_or(0, |map| update_wild_seg_map(map, lit, *delim, segments, pattern, entries))
               }
               WildIndexKind::Other(di) => {
                 let oth = other.get_or_insert_with(|| Box::new(std::array::from_fn(|_| Vec::new())));
@@ -494,10 +562,15 @@ impl WildcardRegistry {
           }
         }
       });
-      for (si, map) in dirty_prefix {
+      let mut publish_prefix = |si: usize, map: WildSegMap| {
         let next = (!map.is_empty()).then(|| Arc::new(map));
         *prefix_mask = if next.is_some() { *prefix_mask | (1u64 << si) } else { *prefix_mask & !(1u64 << si) };
         drops.2.extend(self.prefix_maps[si].swap(next));
+      };
+      match dirty_prefix {
+        SingleOrMap::Empty => {}
+        SingleOrMap::Single(si, map) => publish_prefix(si, map),
+        SingleOrMap::Map(m) => m.into_iter().for_each(|(si, map)| publish_prefix(si, map)),
       }
       if let Some(oth) = other.as_ref() {
         for di in (0..3).filter(|&di| (dirty_other & (1u8 << di)) != 0) {
