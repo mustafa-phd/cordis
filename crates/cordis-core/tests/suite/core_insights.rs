@@ -2897,3 +2897,127 @@ async fn shutdown_cancellation_clears_draining_and_aggregates_errors() {
   let single_drain_err = root_single_drain.shutdown().await.unwrap_err();
   assert_eq!(single_drain_err, CoreError::NotProvided("single-drain".into()));
 }
+
+#[tokio::test]
+async fn scope_store_dispose_sync_rollback_stale_child_drop_does_not_unlink_live_child() {
+  struct RollbackTrigger;
+  impl Service for RollbackTrigger {
+    const NAME: &'static str = "ci/ss-stale-key-rollback-trigger";
+    type Metadata = ();
+  }
+  struct TrackedChild;
+  impl Service for TrackedChild {
+    const NAME: &'static str = "ci/ss-stale-key-tracked-child";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let tracked_disposed = Arc::new(AtomicUsize::new(0));
+
+  let _p_rb = root
+    .provide_scoped::<RollbackTrigger, _>(|exec_ctx| {
+      exec_ctx.on_dispose(|| Err(CoreError::AsyncDisposalRequired))?;
+      Ok(Arc::new(RollbackTrigger))
+    })
+    .unwrap();
+
+  let tr_cnt = Arc::clone(&tracked_disposed);
+  let _p_tr = root
+    .provide_scoped::<TrackedChild, _>(move |exec_ctx| {
+      let c = Arc::clone(&tr_cnt);
+      exec_ctx.on_dispose(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(Arc::new(TrackedChild))
+    })
+    .unwrap();
+
+  // Case 1: Child-level rollback after disposing a sibling synchronously, then attaching a new
+  // child and dropping the previously disposed child. Both the restored child and the newly
+  // attached child must remain linked to `parent` and be disposed when `parent` disposes.
+  {
+    let parent = root.with_child_scope();
+    let child_a = parent.with_child_scope();
+    let child_b = parent.with_child_scope();
+    let _ = child_a.service::<RollbackTrigger>().unwrap();
+    let _ = child_b.service::<TrackedChild>().unwrap();
+
+    // LIFO child disposal: `child_b` disposes synchronously, then `child_a` triggers rollback.
+    assert!(matches!(parent.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    assert!(child_b.is_scope_disposed(), "child_b must be disposed synchronously");
+    assert!(!child_a.is_scope_disposed(), "child_a must remain live after rollback");
+    assert!(!parent.is_scope_disposed(), "parent must roll back to open");
+    assert_eq!(tracked_disposed.load(Ordering::SeqCst), 1);
+
+    // Attach a live disposer on restored `child_a` and attach a new live child `child_c`
+    // (which would reuse slot 1 gen 0 if drain reset Chain generations).
+    let _ = child_a.service::<TrackedChild>().unwrap();
+    let child_c = parent.with_child_scope();
+    let _ = child_c.service::<TrackedChild>().unwrap();
+
+    // Dropping the previously disposed `child_b` must NOT unlink `child_a` or `child_c`.
+    drop(child_b);
+
+    parent.dispose_scope().await.unwrap();
+    assert!(parent.is_scope_disposed());
+    assert!(child_a.is_scope_disposed(), "restored child_a must be disposed with parent");
+    assert!(child_c.is_scope_disposed(), "newly attached child_c must be disposed with parent");
+    assert_eq!(tracked_disposed.load(Ordering::SeqCst), 3);
+  }
+
+  // Case 2: Parent-item rollback in `finish_dispose_sync` after all children were disposed
+  // synchronously. Attaching a new child reuses index 0; dropping the old disposed child
+  // (previously at index 0) must NOT unlink the new live child.
+  {
+    let parent = root.with_child_scope();
+    let _ = parent.service::<RollbackTrigger>().unwrap();
+    let child_0 = parent.with_child_scope();
+    let _ = child_0.service::<TrackedChild>().unwrap();
+
+    assert!(matches!(parent.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    assert!(child_0.is_scope_disposed(), "child_0 must be disposed synchronously");
+    assert!(!parent.is_scope_disposed(), "parent must roll back to open");
+    assert_eq!(tracked_disposed.load(Ordering::SeqCst), 4);
+
+    let child_new = parent.with_child_scope();
+    let _ = child_new.service::<TrackedChild>().unwrap();
+
+    // Dropping `child_0` must NOT unlink `child_new` from slot 0.
+    drop(child_0);
+
+    parent.dispose_scope().await.unwrap();
+    assert!(parent.is_scope_disposed());
+    assert!(child_new.is_scope_disposed(), "child_new must remain attached and dispose with parent");
+    assert_eq!(tracked_disposed.load(Ordering::SeqCst), 5);
+  }
+
+  // Case 3: Repeated rollbacks with multiple disposed children dropped after new children attach.
+  {
+    let parent = root.with_child_scope();
+    let mut disposed_children = Vec::new();
+    let anchor = parent.with_child_scope();
+    let _ = anchor.service::<RollbackTrigger>().unwrap();
+
+    let first_sync = parent.with_child_scope();
+    let _ = first_sync.service::<TrackedChild>().unwrap();
+    assert!(matches!(parent.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    assert!(first_sync.is_scope_disposed());
+    disposed_children.push(first_sync);
+
+    let _ = anchor.service::<TrackedChild>().unwrap();
+    let second_live = parent.with_child_scope();
+    let _ = second_live.service::<TrackedChild>().unwrap();
+    let third_live = parent.with_child_scope();
+    let _ = third_live.service::<TrackedChild>().unwrap();
+
+    // Drop previously disposed child after multiple new children are attached.
+    drop(disposed_children);
+
+    parent.dispose_scope().await.unwrap();
+    assert!(anchor.is_scope_disposed());
+    assert!(second_live.is_scope_disposed(), "second_live must be disposed with parent");
+    assert!(third_live.is_scope_disposed(), "third_live must be disposed with parent");
+    assert_eq!(tracked_disposed.load(Ordering::SeqCst), 9);
+  }
+}
