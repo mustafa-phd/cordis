@@ -466,3 +466,53 @@ fn run_hmr_sse_perf_benchmark() {
     }
   });
 }
+
+#[test]
+#[ignore = "manual InMemorySqlBackend performance benchmark; run explicitly with --ignored --nocapture"]
+fn run_in_memory_sql_perf_benchmark() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::SqlValue;
+  use std::time::Instant;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
+  let store = sql_store_with_limits(InMemorySqlLimits { max_rows_per_table: 20_000, max_total_rows: 100_000, ..Default::default() });
+  let conn = rt.block_on(store.open("bench")).expect("open");
+  rt.block_on(store.execute(&conn, "CREATE TABLE items (id INTEGER, name TEXT, payload TEXT)", &[])).expect("create");
+  for i in 0..2_000i64 {
+    rt.block_on(store.execute(&conn, "INSERT INTO items VALUES (?, ?, ?)", &[SqlValue::S64(i), SqlValue::Text(format!("item-{i:04}")), SqlValue::Text("x".repeat(128))])).expect("insert");
+  }
+
+  // 1. Concurrent SELECT queries across 4 tasks (1000 queries each)
+  let start = Instant::now();
+  rt.block_on(async {
+    let mut handles = Vec::with_capacity(4);
+    for t in 0..4i64 {
+      let s = store.clone();
+      let c = s.open("bench").await.expect("open worker");
+      handles.push(tokio::spawn(async move {
+        for i in 0..500i64 {
+          let target = (t * 500 + i) % 2_000;
+          let rows = s.query(&c, "SELECT * FROM items WHERE id = ?", &[SqlValue::S64(target)]).await.expect("query");
+          black_box(rows.rows.len());
+        }
+      }));
+    }
+    for h in handles {
+      h.await.expect("join");
+    }
+  });
+  let read_ms = start.elapsed().as_secs_f64() * 1_000.0;
+  eprintln!("BENCH in_memory_sql_concurrent_reads_4x500 | total_ms={read_ms:.3}");
+
+  // 2. Transactional single-row INSERT + COMMIT on a 2,000-row table (500 txns)
+  let start = Instant::now();
+  rt.block_on(async {
+    for i in 0..500i64 {
+      let tx = store.begin(&conn).await.expect("begin");
+      store.tx_execute(&tx, "INSERT INTO items VALUES (?, ?, ?)", &[SqlValue::S64(10_000 + i), SqlValue::Text(format!("tx-{i}")), SqlValue::Text("y".repeat(128))]).await.expect("tx_execute");
+      store.commit(&tx).await.expect("commit");
+    }
+  });
+  let tx_ms = start.elapsed().as_secs_f64() * 1_000.0;
+  eprintln!("BENCH in_memory_sql_tx_insert_500_on_2000_rows | total_ms={tx_ms:.3}");
+}

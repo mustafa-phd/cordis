@@ -15,6 +15,79 @@ use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CliSecretValue {
+  String(String),
+  Binary(Vec<u8>),
+}
+impl CliSecretValue {
+  pub fn string(s: impl Into<String>) -> Self {
+    Self::String(s.into())
+  }
+  pub fn binary(b: impl Into<Vec<u8>>) -> Self {
+    Self::Binary(b.into())
+  }
+  pub fn as_str(&self) -> Option<&str> {
+    match self {
+      Self::String(s) => Some(s.as_str()),
+      Self::Binary(_) => None,
+    }
+  }
+  pub fn as_bytes(&self) -> &[u8] {
+    match self {
+      Self::String(s) => s.as_bytes(),
+      Self::Binary(b) => b.as_slice(),
+    }
+  }
+  pub fn to_wasm_secret(&self) -> cordis_package_wasm::SecretValue {
+    match self {
+      Self::String(s) => cordis_package_wasm::SecretValue::string(s.clone()),
+      Self::Binary(b) => cordis_package_wasm::SecretValue::binary(b.clone()),
+    }
+  }
+}
+impl From<String> for CliSecretValue {
+  fn from(s: String) -> Self {
+    Self::String(s)
+  }
+}
+impl From<&str> for CliSecretValue {
+  fn from(s: &str) -> Self {
+    Self::String(s.to_owned())
+  }
+}
+impl From<Vec<u8>> for CliSecretValue {
+  fn from(b: Vec<u8>) -> Self {
+    Self::Binary(b)
+  }
+}
+impl std::fmt::Debug for CliSecretValue {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::String(_) => f.write_str("CliSecretValue::String(<redacted>)"),
+      Self::Binary(b) => write!(f, "CliSecretValue::Binary(<redacted: {} bytes>)", b.len()),
+    }
+  }
+}
+impl Drop for CliSecretValue {
+  fn drop(&mut self) {
+    match self {
+      Self::String(s) => {
+        let mut bytes = std::mem::take(s).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&mut bytes);
+        bytes.clear();
+      }
+      Self::Binary(b) => {
+        b.fill(0);
+        std::hint::black_box(&mut *b);
+        b.clear();
+      }
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
@@ -70,7 +143,7 @@ pub struct WorkerConfig {
   #[serde(default)]
   pub variables: Vec<(String, String)>,
   #[serde(default)]
-  pub secrets: Vec<(String, String)>,
+  pub secrets: Vec<(String, CliSecretValue)>,
   #[serde(default)]
   pub kv_store: Option<String>,
   #[serde(default)]
@@ -85,6 +158,8 @@ pub struct WorkerConfig {
   pub otlp_metrics_endpoint: Option<String>,
   #[serde(default)]
   pub otlp_logs_endpoint: Option<String>,
+  #[serde(default)]
+  pub prelude: Vec<ConfigValue>,
   #[serde(default)]
   pub otlp_headers: Vec<(String, String)>,
   #[serde(default)]
@@ -237,6 +312,7 @@ impl Default for WorkerConfig {
       otlp_traces_endpoint: None,
       otlp_metrics_endpoint: None,
       otlp_logs_endpoint: None,
+      prelude: Vec::new(),
       otlp_headers: vec![],
       otlp_service_name: None,
       otlp_allow_private_ips: false,

@@ -379,6 +379,9 @@ mod app {
         }
         exit_if(out.exit_code);
       }
+      CliAction::Store(action) => {
+        emit_out("store", run_store(&action).unwrap_or_else(|e| die("store", e, c_err)), c_err);
+      }
       CliAction::Run(mut r) => {
         let cp = r.config.path.clone();
         let env = load_env(&cp, &r.env, quiet, c_err);

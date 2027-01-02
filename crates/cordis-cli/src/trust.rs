@@ -771,6 +771,20 @@ pub fn run_trust_sign_timestamp(o: &TrustSignTimestampOptions) -> Result<TrustSi
   })
 }
 
+pub(crate) fn with_tuf_state_lock<T>(state_path: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+  if let Some(parent) = cordis_fs::non_empty_parent(state_path) {
+    cordis_fs::create_dir_all_nofollow(parent, None).map_err(|e| format!("create TUF state directory `{}`: {e}", parent.display()))?;
+  }
+  let mut os = state_path.as_os_str().to_os_string();
+  os.push(".lock");
+  let lock_path = PathBuf::from(os);
+  let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path).map_err(|e| format!("open TUF state lock `{}`: {e}", lock_path.display()))?;
+  file.lock().map_err(|e| format!("acquire TUF state lock `{}`: {e}", lock_path.display()))?;
+  let res = f();
+  let _ = file.unlock();
+  res
+}
+
 pub fn run_trust_verify_tuf(o: &TrustVerifyTufOptions) -> Result<TrustVerifyTufOutput, String> {
   let store_path = PathBuf::from(&o.store_path);
   let store = load_store_file(&store_path)?;
@@ -781,29 +795,37 @@ pub fn run_trust_verify_tuf(o: &TrustVerifyTufOptions) -> Result<TrustVerifyTufO
     None => now_unix_secs("verify_tuf_at")?,
   };
   let state_path = o.state_path.as_deref().map(PathBuf::from);
-  let mut state = match state_path.as_deref() {
-    Some(p) => load_tuf_state(p).map_err(|e| format!("load TUF state `{}`: {e}", p.display()))?,
-    None => TufMetadataState::new(),
-  };
-  let (ts_ver, snap_ver, targets_ver, targets_verified) = if let Some(ref targets_path) = o.targets_path {
-    let tgt_bytes = read_bounded_bytes(Path::new(targets_path), MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF targets `{targets_path}`: {e}"))?;
-    let mut candidate = state.clone();
-    let (vsnap, vtargets) = candidate.verify_and_advance_with_targets_at(&store, &ts_bytes, &snap_bytes, &tgt_bytes, o.targets_threshold, now).map_err(|e| format!("TUF verification failed: {e}"))?;
-    for raw in &o.target_files {
-      let (target_path, file_path) = parse_target_spec(raw)?;
-      let bytes = read_bounded_bytes(&file_path, MAX_WASM_FILE_BYTES).map_err(|e| format!("read target `{}`: {e}", file_path.display()))?;
-      vtargets.verify_target_bytes(&target_path, &bytes).map_err(|e| format!("TUF target verification failed for `{target_path}`: {e}"))?;
+  let run_verify = |state_path_opt: Option<&Path>| -> Result<(u64, u64, Option<u64>, usize), String> {
+    let mut state = match state_path_opt {
+      Some(p) => load_tuf_state(p).map_err(|e| format!("load TUF state `{}`: {e}", p.display()))?,
+      None => TufMetadataState::new(),
+    };
+    let out = if let Some(ref targets_path) = o.targets_path {
+      let tgt_bytes = read_bounded_bytes(Path::new(targets_path), MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF targets `{targets_path}`: {e}"))?;
+      let mut candidate = state.clone();
+      let (vsnap, vtargets) =
+        candidate.verify_and_advance_with_targets_at(&store, &ts_bytes, &snap_bytes, &tgt_bytes, o.targets_threshold, now).map_err(|e| format!("TUF verification failed: {e}"))?;
+      for raw in &o.target_files {
+        let (target_path, file_path) = parse_target_spec(raw)?;
+        let bytes = read_bounded_bytes(&file_path, MAX_WASM_FILE_BYTES).map_err(|e| format!("read target `{}`: {e}", file_path.display()))?;
+        vtargets.verify_target_bytes(&target_path, &bytes).map_err(|e| format!("TUF target verification failed for `{target_path}`: {e}"))?;
+      }
+      state = candidate;
+      (vsnap.timestamp().version, vsnap.snapshot_version(), Some(vtargets.version()), o.target_files.len())
+    } else {
+      ensure(o.target_files.is_empty(), || "`--target` requires `--tuf-targets <targets.postcard>`".to_owned())?;
+      let vsnap = state.verify_and_advance_at(&store, &ts_bytes, &snap_bytes, now).map_err(|e| format!("TUF verification failed: {e}"))?;
+      (vsnap.timestamp().version, vsnap.snapshot_version(), None, 0)
+    };
+    if let Some(p) = state_path_opt {
+      save_tuf_state_atomic(p, &state).map_err(|e| format!("save TUF state `{}`: {e}", p.display()))?;
     }
-    state = candidate;
-    (vsnap.timestamp().version, vsnap.snapshot_version(), Some(vtargets.version()), o.target_files.len())
-  } else {
-    ensure(o.target_files.is_empty(), || "`--target` requires `--tuf-targets <targets.postcard>`".to_owned())?;
-    let vsnap = state.verify_and_advance_at(&store, &ts_bytes, &snap_bytes, now).map_err(|e| format!("TUF verification failed: {e}"))?;
-    (vsnap.timestamp().version, vsnap.snapshot_version(), None, 0)
+    Ok(out)
   };
-  if let Some(ref p) = state_path {
-    save_tuf_state_atomic(p, &state).map_err(|e| format!("save TUF state `{}`: {e}", p.display()))?;
-  }
+  let (ts_ver, snap_ver, targets_ver, targets_verified) = match state_path.as_deref() {
+    Some(p) => with_tuf_state_lock(p, || run_verify(Some(p)))?,
+    None => run_verify(None)?,
+  };
   Ok(TrustVerifyTufOutput { store_path, timestamp_version: ts_ver, snapshot_version: snap_ver, targets_version: targets_ver, targets_verified, state_path, verified: true })
 }
 

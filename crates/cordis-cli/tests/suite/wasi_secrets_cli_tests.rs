@@ -1,5 +1,5 @@
 use crate::common::{TestProject, assert_err_contains, boot_runtime, no_env_opts, ps, rd, sv};
-use cordis_cli::{BuiltinTemplate, CliAction, WorkerConfig, decl_wasm_manifest_schema, parse_args, parse_decl_wasm_manifest, parse_yaml, run_wit_for_world};
+use cordis_cli::{BuiltinTemplate, CliAction, CliSecretValue, WorkerConfig, decl_wasm_manifest_schema, parse_args, parse_decl_wasm_manifest, parse_yaml, run_wit_for_world};
 use cordis_package_wasm::WasmPluginManifest;
 use std::collections::HashSet;
 
@@ -150,12 +150,12 @@ allowed_secret_reveals:
   let CliAction::Run(run_opts) = parse_args(&sv(&["run", "--secret", "API_KEY=s3cr3t", "--secret", "DB_PASS=p=ss"]), WorkerConfig::default()).unwrap() else {
     panic!("expected Run");
   };
-  assert_eq!(run_opts.config.secrets, vec![("API_KEY".to_owned(), "s3cr3t".to_owned()), ("DB_PASS".to_owned(), "p=ss".to_owned())]);
+  assert_eq!(run_opts.config.secrets, vec![("API_KEY".to_owned(), CliSecretValue::string("s3cr3t")), ("DB_PASS".to_owned(), CliSecretValue::string("p=ss"))]);
 
   let CliAction::RunWasm(rw) = parse_args(&sv(&["run", "--secret", "TOKEN=abc", "p.wasm"]), WorkerConfig::default()).unwrap() else {
     panic!("expected RunWasm");
   };
-  assert_eq!(rw.secrets, vec![("TOKEN".to_owned(), "abc".to_owned())]);
+  assert_eq!(rw.secrets, vec![("TOKEN".to_owned(), CliSecretValue::string("abc"))]);
 
   assert_err_contains(parse_args(&sv(&["run", "--secret", "MISSING_EQUALS"]), WorkerConfig::default()), "KEY=VALUE");
 }
@@ -179,7 +179,8 @@ async fn native_runtime_boot_wires_secrets_store_and_enforces_reveal_allowlist()
       wasm_path.display()
     ),
   );
-  let secrets = vec![("API_KEY".to_owned(), "super-secret-42".to_owned()), ("OPAQUE_ONLY".to_owned(), "hidden-val".to_owned()), ("FORBIDDEN".to_owned(), "nope".to_owned())];
+  let secrets =
+    vec![("API_KEY".to_owned(), CliSecretValue::string("super-secret-42")), ("OPAQUE_ONLY".to_owned(), CliSecretValue::string("hidden-val")), ("FORBIDDEN".to_owned(), CliSecretValue::string("nope"))];
 
   let cfg = WorkerConfig { path: ps(&cfg_path), allow_unsigned_wasm: true, secrets, env: no_env_opts(), ..WorkerConfig::default() };
   let runtime = boot_runtime(&cfg).await;

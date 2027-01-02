@@ -1028,10 +1028,11 @@ fn cli_inspect_wasm_component_text_wit_json_manifest_diff_link_check_and_complet
   use cordis_cli::{InspectOptions, Shell, format_inspect_text, format_inspect_wit, generate_completions, run_inspect, run_inspect_output};
   use cordis_package_wasm::DetectedWasmWorld;
 
-  let CliAction::Inspect(o) = parse_args(&sv(&["inspect", "plug.wasm", "--json", "--wit", "--manifest", "m.yaml", "--check-link"]), WorkerConfig::default()).unwrap() else {
-    panic!("expected Inspect")
-  };
-  assert_eq!(o, InspectOptions { wasm_path: "plug.wasm".into(), json: true, wit: true, manifest_path: Some("m.yaml".into()), check_link: true });
+  let CliAction::Inspect(o) = parse_args(&sv(&["inspect", "plug.wasm", "--json", "--manifest", "m.yaml", "--check-link"]), WorkerConfig::default()).unwrap() else { panic!("expected Inspect") };
+  assert_eq!(o, InspectOptions { wasm_path: "plug.wasm".into(), json: true, wit: false, manifest_path: Some("m.yaml".into()), check_link: true });
+  let CliAction::Inspect(o_wit) = parse_args(&sv(&["inspect", "plug.wasm", "--wit"]), WorkerConfig::default()).unwrap() else { panic!("expected Inspect") };
+  assert_eq!(o_wit, InspectOptions { wasm_path: "plug.wasm".into(), json: false, wit: true, manifest_path: None, check_link: false });
+  assert_err_contains(parse_args(&sv(&["inspect", "plug.wasm", "--json", "--wit"]), WorkerConfig::default()), "cannot use `--json` and `--wit` together");
   assert_err_contains(parse_args(&sv(&["inspect"]), WorkerConfig::default()), "missing required <wasm> path");
 
   let dir = TestProject::new("cli-inspect");

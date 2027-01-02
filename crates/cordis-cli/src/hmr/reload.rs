@@ -10,6 +10,7 @@ impl WasmHmr {
         config,
         plugins: Mutex::new(HashMap::new()),
         dep_to_roots: Mutex::new(HashMap::new()),
+        dir_to_plugins: Mutex::new(HashMap::new()),
         reload_lock: AsyncMutex::new(()),
         events_tx,
         next_seq: AtomicU64::new(0),
@@ -55,11 +56,12 @@ impl WasmHmr {
     let limits = crate::wasm_host::validate_manifest_policy(l, &manifest).map_err(HmrError::WasmHost)?;
     let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
     let key = existing_key.unwrap_or_else(|| crate::canonical_key_path(p));
-    let (digest, sig_digest, manifest_digest, prov_digest) = (
+    let (digest, sig_digest, manifest_digest, prov_digest, tuf_digest) = (
       if manifest.dependencies.is_empty() { Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO) } else { Blake3Hash::ZERO },
       Self::hash_bounded_file(&wasm_signature_sidecar_path(&key), MAX_SIGNATURE_FILE_BYTES),
       cordis_package_wasm::find_wasm_sidecar_manifest(&key).and_then(|p| Self::hash_bounded_file(&p, MAX_MANIFEST_FILE_BYTES)),
       l.provenance_policy().and_then(|_| Self::hash_bounded_file(&wasm_provenance_sidecar_path(&key), MAX_DSSE_ENVELOPE_BYTES)),
+      l.tuf_policy().and_then(|_| Self::compute_tuf_dir_digest(&key)),
     );
     let canon_sidecar_base = reload_context.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&key)).and_then(|b| std::fs::canonicalize(b).ok()).map(Arc::<Path>::from);
     let manifest_dir =
@@ -76,6 +78,7 @@ impl WasmHmr {
       sig_digest,
       manifest_digest,
       prov_digest,
+      tuf_digest,
       canon_sidecar_base,
       manifest_dir,
       dep_paths: dep_paths.clone(),
@@ -86,6 +89,8 @@ impl WasmHmr {
       let prev = plugins.insert(key.clone(), entry);
       let mut dep_idx = lock(&self.inner.dep_to_roots);
       Self::sync_dep_index(&mut dep_idx, &key, prev.as_ref().map_or(&[], |e| &e.dep_paths), &dep_paths);
+      let mut dir_idx = lock(&self.inner.dir_to_plugins);
+      Self::insert_dir_index(&mut dir_idx, &key);
     }
     Ok(key)
   }
@@ -99,6 +104,8 @@ impl WasmHmr {
     if let Some((rk, entry)) = removed {
       let mut dep_idx = lock(&self.inner.dep_to_roots);
       Self::sync_dep_index(&mut dep_idx, &rk, &entry.dep_paths, &[]);
+      let mut dir_idx = lock(&self.inner.dir_to_plugins);
+      Self::remove_dir_index(&mut dir_idx, &rk);
       true
     } else {
       false
@@ -210,6 +217,39 @@ impl WasmHmr {
       }
     }
   }
+  fn insert_dir_index(index: &mut HashMap<PathBuf, HashSet<PathBuf>>, key: &Path) {
+    let dir = non_empty_parent(key).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let canon = crate::canonical_key_path(&dir);
+    index.entry(canon.clone()).or_default().insert(key.to_path_buf());
+    if canon != dir {
+      index.entry(dir).or_default().insert(key.to_path_buf());
+    }
+  }
+  fn remove_dir_index(index: &mut HashMap<PathBuf, HashSet<PathBuf>>, key: &Path) {
+    let dir = non_empty_parent(key).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let canon = crate::canonical_key_path(&dir);
+    for d in [canon, dir] {
+      if let Some(set) = index.get_mut(&d) {
+        set.remove(key);
+        if set.is_empty() {
+          index.remove(&d);
+        }
+      }
+    }
+  }
+  fn is_tuf_metadata_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case("timestamp.postcard") || name.eq_ignore_ascii_case("snapshot.postcard") || name.eq_ignore_ascii_case("targets.postcard")
+  }
+  fn hash_tuf_bundle(bundle: &cordis_package_wasm::TufMetadataBundle) -> Blake3Hash {
+    let mut acc = Vec::with_capacity(96);
+    acc.extend_from_slice(blake3_hash(&bundle.timestamp_bytes).as_bytes());
+    acc.extend_from_slice(blake3_hash(&bundle.snapshot_bytes).as_bytes());
+    acc.extend_from_slice(blake3_hash(&bundle.targets_bytes).as_bytes());
+    blake3_hash(&acc)
+  }
+  fn compute_tuf_dir_digest(wasm_path: &Path) -> Option<Blake3Hash> {
+    cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_tuf_bundle(wasm_path).ok().flatten().as_ref().map(Self::hash_tuf_bundle)
+  }
   fn strip_provenance_suffix(s: &str) -> Option<&str> {
     let ext = b".intoto.json";
     let b = s.as_bytes();
@@ -231,6 +271,7 @@ impl WasmHmr {
           || is_wasm_path(t)
           || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path)
           || Self::strip_provenance_suffix(t).is_some_and(is_wasm_path)
+          || t.rsplit('/').next().is_some_and(Self::is_tuf_metadata_file)
           || t.rsplit('/').next().and_then(Self::sidecar_manifest_wasm_name).is_some())
     }));
     let d_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
@@ -254,6 +295,8 @@ impl WasmHmr {
         Change::WasmProvenance(p.with_file_name(stem))
       } else if let Some(wasm_name) = fname.and_then(Self::sidecar_manifest_wasm_name) {
         Change::WasmManifest(p.with_file_name(wasm_name))
+      } else if fname.is_some_and(Self::is_tuf_metadata_file) {
+        Change::WasmTuf(non_empty_parent(&p).map_or_else(|| PathBuf::from("."), Path::to_path_buf))
       } else {
         let ps = p.to_string_lossy();
         if is_css_path(&ps) {
@@ -456,7 +499,6 @@ impl WasmHmr {
       Err(msg) => return (invalidate_digests(), compile_err(&fallback_name, msg)).1,
     };
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
-    let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && prov_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
     let plugin_loader = if effective_manifest.dependencies.is_empty() {
       loader.clone()
     } else {
@@ -478,12 +520,21 @@ impl WasmHmr {
     } else {
       None
     };
+    let cur_tuf_digest = tuf_metadata.as_ref().map(Self::hash_tuf_bundle);
+    let tuf_unchanged = cur_tuf_digest == e.tuf_digest;
+    let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && prov_unchanged && tuf_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
     let source = WasmSource::bytes(name.clone(), preread_wasm);
     let comp = match plugin_loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, tuf_metadata }).await
     {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
-      Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
+      Err(er) => {
+        invalidate_digests();
+        if !tuf_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+          slot.tuf_digest = Some(Blake3Hash::ZERO);
+        }
+        return compile_err(&name, er.to_string());
+      }
     };
     let (digest, obs) =
       (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new));
@@ -518,8 +569,8 @@ impl WasmHmr {
       let mut plugins = lock(&self.inner.plugins);
       if let Some(slot) = plugins.get_mut(&key) {
         let old_deps = std::mem::replace(&mut slot.dep_paths, new_dep_paths);
-        (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest, slot.prov_digest, slot.manifest_dir) =
-          (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest, cur_prov_digest, dep_dir);
+        (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest, slot.prov_digest, slot.tuf_digest, slot.manifest_dir) =
+          (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest, cur_prov_digest, cur_tuf_digest, dep_dir);
         let mut dep_idx = lock(&self.inner.dep_to_roots);
         Self::sync_dep_index(&mut dep_idx, &key, &old_deps, &slot.dep_paths);
       }
@@ -545,23 +596,30 @@ impl WasmHmr {
           h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
         } else {
           let mut wasm_events: Vec<PathBuf> = Vec::new();
+          let mut tuf_dirs: Vec<PathBuf> = Vec::new();
           let mut css_events: Vec<(PathBuf, Option<Arc<Path>>)> = Vec::new();
           #[cfg(feature = "template")]
           let mut template_events: Vec<(PathBuf, cordis_fs::WatchEventKind)> = Vec::new();
           for ch in batch.items {
             match ch {
               Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) | Change::WasmProvenance(p) => wasm_events.push(p),
+              Change::WasmTuf(dir) => tuf_dirs.push(dir),
               Change::Css(p, root) => css_events.push((p, root)),
               #[cfg(feature = "template")]
               Change::Template(p, kind) => template_events.push((p, kind)),
             }
           }
-          if !wasm_events.is_empty() {
-            let resolved = tokio::task::spawn_blocking(move || wasm_events.into_iter().map(|p| (crate::canonical_key_path(&p), p)).collect::<Vec<_>>()).await.unwrap_or_default();
+          if !wasm_events.is_empty() || !tuf_dirs.is_empty() {
+            let (resolved, resolved_tuf_dirs) = tokio::task::spawn_blocking(move || {
+              (wasm_events.into_iter().map(|p| (crate::canonical_key_path(&p), p)).collect::<Vec<_>>(), tuf_dirs.into_iter().map(|d| (crate::canonical_key_path(&d), d)).collect::<Vec<_>>())
+            })
+            .await
+            .unwrap_or_default();
             let targets = {
               let plugins = lock(&h.inner.plugins);
               let deps = lock(&h.inner.dep_to_roots);
-              let (mut seen, mut out) = (HashSet::with_capacity(resolved.len()), Vec::with_capacity(resolved.len()));
+              let dir_idx = lock(&h.inner.dir_to_plugins);
+              let (mut seen, mut out) = (HashSet::with_capacity(resolved.len() + resolved_tuf_dirs.len()), Vec::with_capacity(resolved.len() + resolved_tuf_dirs.len()));
               for (canon, raw) in resolved {
                 if let Some(roots) = deps.get(&canon).or_else(|| deps.get(&raw)) {
                   if let Some((root_key, _)) = plugins.get_key_value(&raw).or_else(|| plugins.get_key_value(&canon))
@@ -578,6 +636,17 @@ impl WasmHmr {
                   }
                 } else if seen.insert(canon) {
                   out.push(raw);
+                }
+              }
+              for (canon_dir, raw_dir) in resolved_tuf_dirs {
+                if let Some(keys) = dir_idx.get(&canon_dir).or_else(|| dir_idx.get(&raw_dir)) {
+                  let mut sorted_keys: Vec<PathBuf> = keys.iter().cloned().collect();
+                  sorted_keys.sort();
+                  for pk in sorted_keys {
+                    if seen.insert(pk.clone()) {
+                      out.push(pk);
+                    }
+                  }
                 }
               }
               out

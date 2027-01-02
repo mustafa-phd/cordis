@@ -296,6 +296,11 @@ pub(crate) struct PreloadedInclude {
   overlay_digests: [Option<Blake3Hash>; 3],
   pub(crate) effective_tree: Vec<ConfigValue>,
 }
+impl PreloadedInclude {
+  pub(crate) fn from_items(items: Vec<ConfigValue>) -> Self {
+    Self { digest: Blake3Hash::ZERO, base_digest: Blake3Hash::ZERO, base_items: items.clone(), overlay_layers: OverlayLayers::default(), overlay_digests: [None, None, None], effective_tree: items }
+  }
+}
 #[derive(Clone)]
 pub struct Include {
   state: Arc<IncludeState>,

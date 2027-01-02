@@ -224,20 +224,32 @@ fn apply_bind_overrides(cmd: &str, p: &Parsed, overrides: &mut Vec<(String, Stri
   }
   Ok(())
 }
-fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+pub(super) fn reject_conflicting_output_flags(cmd: &str, active: &[(&str, bool)]) -> Result<(), CliError> {
+  let mut first: Option<&str> = None;
+  for &(flag, is_set) in active {
+    if is_set {
+      if let Some(prev) = first {
+        return Err(syn(cmd, format!("cannot use `{prev}` and `{flag}` together")));
+      }
+      first = Some(flag);
+    }
+  }
+  Ok(())
+}
+fn parse_kv_file(cmd: &str, flag: &str, path_raw: &str, mut emit: impl FnMut(String, String)) -> Result<(), CliError> {
   let trimmed = path_raw.trim();
-  ensure(!trimmed.is_empty(), || syn(cmd, "invalid `--variable` file spec: path cannot be empty"))?;
+  ensure(!trimmed.is_empty(), || syn(cmd, format!("invalid `{flag}` file spec: path cannot be empty")))?;
   let path = std::path::Path::new(trimmed);
-  let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
+  let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `{flag}` file `{trimmed}`: {e}")))?;
   let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
   #[cfg(any(feature = "json", feature = "builder"))]
   let mut emit_kv = |fmt: &str, k: String, v: Option<String>| -> Result<(), CliError> {
-    let s = v.ok_or_else(|| syn(cmd, format!("invalid {fmt} in `--variable` file `{trimmed}`: expected scalar value for `{k}`")))?;
-    ensure(!k.trim().is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
-    (out.push((k.trim().to_owned(), s)), Ok(())).1
+    let s = v.ok_or_else(|| syn(cmd, format!("invalid {fmt} in `{flag}` file `{trimmed}`: expected scalar value for `{k}`")))?;
+    ensure(!k.trim().is_empty(), || syn(cmd, format!("`{flag}` file `{trimmed}` contains an empty key")))?;
+    (emit(k.trim().to_owned(), s), Ok(())).1
   };
   #[cfg(not(any(feature = "json", feature = "builder")))]
-  let _ = (&text, &out);
+  let _ = (&text, &mut emit);
   match ext.to_ascii_lowercase().as_str() {
     "json" => {
       #[cfg(feature = "json")]
@@ -251,7 +263,7 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
           Uint(u64),
           Float(f64),
         }
-        serde_json::from_str::<std::collections::BTreeMap<String, JsonVarScalar>>(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(
+        serde_json::from_str::<std::collections::BTreeMap<String, JsonVarScalar>>(&text).map_err(|e| syn(cmd, format!("invalid JSON in `{flag}` file `{trimmed}`: {e}")))?.into_iter().try_for_each(
           |(k, v)| {
             emit_kv(
               "JSON",
@@ -268,11 +280,11 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
         )
       }
       #[cfg(not(feature = "json"))]
-      Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
+      Err(syn(cmd, format!("`{flag}` JSON file `{trimmed}` requires the `json` feature")))
     }
     "toml" => {
       #[cfg(feature = "builder")]
-      return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
+      return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `{flag}` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
         emit_kv(
           "TOML",
           k,
@@ -284,15 +296,15 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
         )
       });
       #[cfg(not(feature = "builder"))]
-      Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))
+      Err(syn(cmd, format!("`{flag}` TOML file `{trimmed}` requires the `builder` feature")))
     }
-    _ => Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`"))),
+    _ => Err(syn(cmd, format!("unsupported `{flag}` file `{trimmed}`: expected `.json` or `.toml`"))),
   }
 }
 pub(super) fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
   for raw in raw_specs {
     if let Some(file_path) = raw.strip_prefix('@') {
-      parse_variable_file(cmd, file_path, out)?;
+      parse_kv_file(cmd, "--variable", file_path, |k, v| out.push((k, v)))?;
       continue;
     }
     let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--variable` `{raw}`: expected `KEY=VALUE`, `KEY=@FILE`, `@FILE.json`, or `@FILE.toml`")))?;
@@ -311,19 +323,25 @@ pub(super) fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item 
   }
   Ok(())
 }
-pub(super) fn parse_secret_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+pub(super) fn parse_secret_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, crate::CliSecretValue)>) -> Result<(), CliError> {
   for raw in raw_specs {
-    let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--secret` `{raw}`: expected `KEY=VALUE` or `KEY=@FILE`")))?;
+    if let Some(file_path) = raw.strip_prefix('@') {
+      parse_kv_file(cmd, "--secret", file_path, |k, v| out.push((k, crate::CliSecretValue::String(v))))?;
+      continue;
+    }
+    let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--secret` `{raw}`: expected `KEY=VALUE`, `KEY=@FILE`, `@FILE.json`, or `@FILE.toml`")))?;
     let key = k.trim();
     ensure(!key.is_empty(), || syn(cmd, format!("invalid `--secret` `{raw}`: key cannot be empty")))?;
     let val = if let Some(file_path) = v.strip_prefix('@') {
       let trimmed = file_path.trim();
       ensure(!trimmed.is_empty(), || syn(cmd, format!("invalid `--secret` `{raw}`: file path after `@` cannot be empty")))?;
-      crate::read_bounded_string(std::path::Path::new(trimmed), crate::MAX_CONFIG_FILE_BYTES)
-        .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
-        .map_err(|e| CliError::Runtime(format!("read `--secret` value file `{trimmed}`: {e}")))?
+      let bytes = cordis_fs::read_bounded_bytes(std::path::Path::new(trimmed), crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--secret` value file `{trimmed}`: {e}")))?;
+      match String::from_utf8(bytes) {
+        Ok(s) => crate::CliSecretValue::String(s.trim_end_matches(['\r', '\n']).to_owned()),
+        Err(e) => crate::CliSecretValue::Binary(e.into_bytes()),
+      }
     } else {
-      v.to_owned()
+      crate::CliSecretValue::String(v.to_owned())
     };
     out.push((key.to_owned(), val));
   }

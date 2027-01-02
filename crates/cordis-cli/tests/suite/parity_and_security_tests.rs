@@ -283,7 +283,7 @@ async fn worker_mode_secret_flag_grants_secret_capability_ceiling() {
     path: cfg_path.to_string_lossy().into_owned(),
     base_url: Some(dir.path().to_string_lossy().into_owned()),
     allow_unsigned_wasm: true,
-    secrets: vec![("API_KEY".to_owned(), "super-secret-value".to_owned())],
+    secrets: vec![("API_KEY".to_owned(), cordis_cli::CliSecretValue::string("super-secret-value"))],
     ..Default::default()
   };
 

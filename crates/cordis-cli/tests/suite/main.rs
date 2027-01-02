@@ -15,6 +15,8 @@ mod common_temp_dir;
 mod config_and_diagnostics_tests;
 mod env_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod hardening_and_features_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod hmr_and_bridges_tests;
 #[cfg(all(feature = "http", feature = "json", not(target_arch = "wasm32")))]
 mod oci_tests;

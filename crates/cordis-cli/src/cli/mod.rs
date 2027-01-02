@@ -252,7 +252,7 @@ const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port
 const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "Override server bind host (bare --host binds 0.0.0.0)");
 const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind host:port");
 const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
-const SECRET: OptSpec = OptSpec::ml("secret", None, "spec", "Set WASI Cloud secret (KEY=VALUE or KEY=@FILE)");
+const SECRET: OptSpec = OptSpec::ml("secret", None, "spec", "Set WASI Cloud secret (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
 const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
 const BLOB: OptSpec = OptSpec::vl("blob-store", None, "path", "WASI Cloud blob store directory path (or `memory`)");
 const SQL_DB: OptSpec = OptSpec::ml("sql-db", None, "name", "Allow WASI SQL database name (repeatable)");
@@ -362,7 +362,7 @@ const RUN_O: &[OptSpec] = &[
   OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_CACHE_DIR, H,
 ];
 const DEV_O: &[OptSpec] = &[
-  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, SECRET, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP,
+  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, DEP, WM, WI, EA, DIR, VAR, SECRET, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP,
   OTLP_METRICS_EP, OTLP_LOGS_EP, OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, REQ_TUF, TUF_STATE, TUF_THRESHOLD, LH, H,
 ];
 const KEYGEN_O: &[OptSpec] = &[
@@ -476,6 +476,18 @@ const SCHEMA_O: &[OptSpec] = &[
   OUT,
   H,
 ];
+const STORE_O: &[OptSpec] = &[
+  OptSpec::vl("store", Some('s'), "path", "Local KV snapshot file or blobstore directory path"),
+  KV,
+  BLOB,
+  OptSpec::vl("bucket", Some('b'), "name", "KV bucket name (default: default)"),
+  OptSpec::vl("prefix", None, "pfx", "Filter KV keys by prefix"),
+  OptSpec::vl("file", Some('f'), "path", "Read value/object bytes from file"),
+  OptSpec::vl("ttl-ms", None, "ms", "Optional KV entry TTL in milliseconds"),
+  OUT,
+  JS,
+  H,
+];
 pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("", &[], &[], "cordis [-C <dir>] <command> [options]", "Cordis CLI", ROOT_O),
   cmd("help", &["h"], &[], "cordis help [command]", "Display command help", &[H]),
@@ -536,6 +548,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
   cmd("oci", &[], &["push", "pull", "login", "logout"], "cordis oci <push|pull|login|logout> [args] [options]", "Authenticate with and push/pull signed WASM plugins via OCI v1.1 registries", OCI_O),
+  cmd("store", &[], &["kv", "blob"], "cordis store <kv|blob> <action> [args...] [options]", "Inspect and seed local KV snapshots and blob stores", STORE_O),
   cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
 ];
 pub fn is_valid_external_subcommand_name(name: &str) -> bool {
