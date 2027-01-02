@@ -36,12 +36,6 @@ pub struct WasiSecretHandle {
   _reservation: HostHeapReservation,
 }
 
-impl Drop for WasiSecretHandle {
-  fn drop(&mut self) {
-    self.value.zeroize();
-  }
-}
-
 fn map_secrets_err(err: SecretsError) -> secrets_wit::store::SecretsError {
   match err {
     SecretsError::Upstream(msg) => secrets_wit::store::SecretsError::Upstream(msg),
@@ -56,12 +50,13 @@ type FetchSecretFuture<'a> = Box<dyn Future<Output = wasmtime::Result<(SecretHan
 fn fetch_secret<'a>(mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, key: &WasmStr, field: Option<&WasmStr>) -> FetchSecretFuture<'a> {
   use secrets_wit::store::SecretsError as WitErr;
   charge_async!(store, metric, WitErr::Io);
-  let key_str = try_res_async!(try_trap_async!(lift_bounded_str(&store, key, "secret key")).map_err(WitErr::Io));
+  let (key_str, mut req_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, key, "secret key")).map_err(WitErr::Io));
   let field_str = match field {
     Some(f) => {
-      let lifted = try_res_async!(try_trap_async!(lift_bounded_str(&store, f, "secret field")).map_err(WitErr::Io));
+      let (lifted, f_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, f, "secret field")).map_err(WitErr::Io));
       let total = key_str.len().saturating_add(lifted.len());
       try_res_async!(check_payload_len(store.data(), "secret key and field", total).map_err(WitErr::Io));
+      req_res.absorb(f_res);
       Some(lifted)
     }
     None => None,
@@ -77,6 +72,7 @@ fn fetch_secret<'a>(mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, me
       Ok(r) => r,
       Err(err) => return Ok((Err(WitErr::Io(err)),)),
     };
+    drop(req_res);
     let value = match res {
       Ok(v) => v,
       Err(err) => return Ok((Err(map_secrets_err(err)),)),

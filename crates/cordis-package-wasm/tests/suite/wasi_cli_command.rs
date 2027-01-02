@@ -227,3 +227,65 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
   );
   let _ = fp.dispose().await;
 }
+
+#[tokio::test]
+async fn wasi_cli_i32_exit_does_not_poison_warm_instance_pool() {
+  let wat = format!(
+    r#"(component
+      (import "wasi:cli/exit@0.2.0" (instance $exit_if
+        (export "exit" (func (param "status" (result))))
+      ))
+      (alias export $exit_if "exit" (func $exit_fn))
+      (core func $c_exit (canon lower (func $exit_fn)))
+      {mem}
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "e" "exit" (func $exit (param i32)))
+        (global $poisoned (mut i32) (i32.const 0))
+        (func (export "apply") (param i32 i32) (result i32) {ok})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (i32.store (i32.const 256) (global.get $poisoned))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+        (func (export "run") (result i32)
+          (global.set $poisoned (i32.const 99))
+          (call $exit (i32.const 1))
+          (i32.const 0)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "e" (instance (export "exit" (func $c_exit))))
+      ))
+      (func $run_lift (result (result)) (canon lift (core func $impl_inst "run")))
+      (instance $run_exp (export "run" (func $run_lift)))
+      (export "wasi:cli/run@0.2.0" (instance $run_exp))
+      {lifts}
+    )"#,
+    mem = common::mem_mod_wat(1, 1024, ""),
+    ok = common::OK_UNIT_WAT,
+    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let wasm = wat::parse_str(&wat).expect("parse dual-export I32Exit component");
+
+  let ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), ..WasmResourceLimits::default() });
+  let compiled = compile_bytes(&loader, "i32-exit-pool", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+
+  // 1. Baseline call observes clean instance state (poisoned == 0).
+  assert_eq!(handle.call_service("svc", "read", vec![]).await.unwrap(), 0u32.to_le_bytes().to_vec());
+
+  // 2. run_wasi_command mutates global to 99 and unwinds via wasi:cli/exit (I32Exit(1)).
+  let out = handle.run_wasi_command().await.expect("I32Exit should return exit code");
+  assert_eq!(out.exit_code, 1);
+
+  // 3. Subsequent call must run on a fresh instance (poisoned == 0), NOT the unwound instance (99).
+  assert_eq!(handle.call_service("svc", "read", vec![]).await.unwrap(), 0u32.to_le_bytes().to_vec(), "unwound I32Exit instance must not be recycled into warm idle pool");
+  fiber.dispose().await.unwrap();
+}

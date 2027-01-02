@@ -1791,17 +1791,174 @@ async fn composed_dependencies_enforce_size_trust_ledger_ceilings_budget_and_cac
   };
   assert!(revoked_err.contains("revoked"), "unexpected revocation error: {revoked_err}");
 
-  // 3. Per-plugin capability ceiling on a dependency clamps the composed plugin's capabilities.
+  // 3. Per-plugin capability ceiling on a dependency genuinely denies host capabilities attempted by the dependency.
+  let emit_leaf_wasm = wat::parse_str(format!(
+    r#"(component
+      (import "cordis:plugin/host@1.0.0" (instance $host
+        (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
+      ))
+      (alias export $host "emit" (func $emit))
+      {mem}
+      (core func $c_emit (canon lower (func $emit) (memory $memory) (realloc $realloc)))
+      (core module $m
+        (import "m" "memory" (memory 1))
+        (import "h" "emit" (func $emit (param i32 i32 i32 i32 i32)))
+        (data (i32.const 64) "denied.event")
+        (func (export "base") (result i32)
+          (call $emit (i32.const 64) (i32.const 12) (i32.const 0) (i32.const 0) (i32.const 256))
+          (i32.load8_u (i32.const 256))
+        )
+      )
+      (core instance $i (instantiate $m
+        (with "m" (instance $mem_inst))
+        (with "h" (instance (export "emit" (func $c_emit))))
+      ))
+      (func $base (result u32) (canon lift (core func $i "base")))
+      (instance $exp (export "base" (func $base)))
+      (export "acme:test/leaf@0.1.0" (instance $exp))
+    )"#,
+    mem = mem_mod_wat(1, 1024, ""),
+  ))
+  .expect("parse emit leaf");
+
   let ceiling_policy = WasmCapabilityCeilingPolicy::per_plugin(HashMap::from([("clamped-leaf".to_owned(), WasmCapabilitySet::deny_all())]));
   let ceiling_loader = permissive_loader(WasmResourceLimits::default())
     .with_allowed_events(["allowed.event", "denied.event"])
     .with_capability_ceiling(ceiling_policy)
-    .with_dependency(WasmComponentDependency::new("clamped-leaf", leaf_wasm.clone()));
+    .with_dependency(WasmComponentDependency::new("clamped-leaf", emit_leaf_wasm));
   let clamped_compiled = compile_bytes(&ceiling_loader, "clamped-root", root_wasm.clone(), CompileOptions::default()).await.expect("compile clamped");
   let clamped_ctx = Context::new();
   let (clamped_fiber, clamped_handle, _) = mount_compiled(&clamped_ctx, &ceiling_loader, clamped_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
-  assert_eq!(clamped_handle.call_service("math", "compute", Vec::new()).await.unwrap(), 42u32.to_le_bytes().to_vec());
+  // emit returns Result<u32, String>: discriminant 1 means Err (CapabilityDenied), whereas 0 means Ok.
+  assert_eq!(
+    clamped_handle.call_service("math", "compute", Vec::new()).await.unwrap(),
+    1u32.to_le_bytes().to_vec(),
+    "clamped dependency must receive Err (discriminant 1) when attempting denied emit"
+  );
   clamped_fiber.dispose().await.expect("dispose clamped");
+
+  // 3b. Dependency security: fuel exhaustion, epoch interruption, memory exhaustion, and trap recovery/cleanup.
+  use cordis_package_wasm::WasmTrapKind;
+  use std::time::Duration;
+  let fault_leaf_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (memory 1)
+        (func (export "val") (result i32) (i32.const 41))
+        (func (export "spin") (result i32) (loop $l (br $l)) (i32.const 0))
+        (func (export "oom") (result i32) (memory.grow (i32.const 512)))
+        (func (export "trap") (result i32) (unreachable))
+      )
+      (core instance $i (instantiate $m))
+      (func $val (result u32) (canon lift (core func $i "val")))
+      (func $spin (result u32) (canon lift (core func $i "spin")))
+      (func $oom (result s32) (canon lift (core func $i "oom")))
+      (func $trap (result u32) (canon lift (core func $i "trap")))
+      (instance $exp
+        (export "val" (func $val))
+        (export "spin" (func $spin))
+        (export "oom" (func $oom))
+        (export "trap" (func $trap))
+      )
+      (export "acme:comp/fault-leaf@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse fault leaf");
+
+  let fault_root_wasm = wat::parse_str(format!(
+    r#"(component
+      (import "acme:comp/fault-leaf@0.1.0" (instance $leaf
+        (export "val" (func (result u32)))
+        (export "spin" (func (result u32)))
+        (export "oom" (func (result s32)))
+        (export "trap" (func (result u32)))
+      ))
+      (alias export $leaf "val" (func $val))
+      (alias export $leaf "spin" (func $spin))
+      (alias export $leaf "oom" (func $oom))
+      (alias export $leaf "trap" (func $trap))
+      {mem}
+      (core func $c_val (canon lower (func $val)))
+      (core func $c_spin (canon lower (func $spin)))
+      (core func $c_oom (canon lower (func $oom)))
+      (core func $c_trap (canon lower (func $trap)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "l" "val" (func $val (result i32)))
+        (import "l" "spin" (func $spin (result i32)))
+        (import "l" "oom" (func $oom (result i32)))
+        (import "l" "trap" (func $trap (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {ok})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $first i32)
+          (local $res i32)
+          (local.set $first (i32.load8_u (local.get $mp)))
+          (if (i32.eq (local.get $first) (i32.const 115)) ;; 's' -> spin
+            (then (local.set $res (call $spin)))
+            (else
+              (if (i32.eq (local.get $first) (i32.const 111)) ;; 'o' -> oom
+                (then (local.set $res (call $oom)))
+                (else
+                  (if (i32.eq (local.get $first) (i32.const 116)) ;; 't' -> trap
+                    (then (local.set $res (call $trap)))
+                    (else (local.set $res (call $val)))
+                  )
+                )
+              )
+            )
+          )
+          (i32.store (i32.const 256) (local.get $res))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "l" (instance
+          (export "val" (func $c_val))
+          (export "spin" (func $c_spin))
+          (export "oom" (func $c_oom))
+          (export "trap" (func $c_trap))
+        ))
+      ))
+      {lifts}
+    )"#,
+    mem = mem_mod_wat(1, 1024, ""),
+    ok = OK_UNIT_WAT,
+    lifts = GUEST_LIFTS_AND_EXPORT_WAT,
+  ))
+  .expect("parse fault root");
+
+  // Fuel exhaustion, memory exhaustion, and trap cleanup inside dependency.
+  let sec_limits = WasmResourceLimits { initial_fuel: Some(50_000), max_memory_bytes: 2 * 1024 * 1024, ..WasmResourceLimits::default() };
+  let sec_loader = permissive_loader(sec_limits).with_dependency(WasmComponentDependency::new("fault-leaf", fault_leaf_wasm.clone()));
+  let sec_compiled = compile_bytes(&sec_loader, "fault-root", fault_root_wasm.clone(), CompileOptions::default()).await.expect("compile fault");
+  let sec_ctx = Context::new();
+  let (sec_fiber, sec_handle, _) = mount_compiled(&sec_ctx, &sec_loader, sec_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let fuel_err = sec_handle.call_service("sec", "spin", Vec::new()).await.expect_err("dep infinite loop must exhaust fuel");
+  assert!(matches!(fuel_err.trap_kind(), Some(WasmTrapKind::OutOfFuel { .. })), "expected OutOfFuel in dep, got: {fuel_err:?}");
+  // Memory grow of 512 pages (32 MiB) exceeds 2 MiB max_memory_bytes -> trapped with MemoryLimitExceeded.
+  let oom_err = sec_handle.call_service("sec", "oom", Vec::new()).await.expect_err("dep memory.grow past limit must trap");
+  assert!(matches!(oom_err.trap_kind(), Some(WasmTrapKind::MemoryLimitExceeded { .. })), "expected MemoryLimitExceeded in dep, got: {oom_err:?}");
+  let trap_err = sec_handle.call_service("sec", "trap", Vec::new()).await.expect_err("dep unreachable must trap");
+  assert!(matches!(trap_err.trap_kind(), Some(WasmTrapKind::Unreachable)), "expected Unreachable trap in dep, got: {trap_err:?}");
+  // After trap cleanup, a subsequent call recovers cleanly on a fresh instance.
+  assert_eq!(sec_handle.call_service("sec", "val", Vec::new()).await.unwrap(), 41u32.to_le_bytes().to_vec());
+  sec_fiber.dispose().await.expect("dispose sec");
+
+  // Epoch interruption inside dependency.
+  let epoch_limits = WasmResourceLimits { initial_fuel: None, epoch_tick_interval: Some(Duration::from_millis(5)), epoch_deadline: Some(2), ..WasmResourceLimits::default() };
+  let epoch_loader = permissive_loader(epoch_limits).with_dependency(WasmComponentDependency::new("epoch-leaf", fault_leaf_wasm));
+  let epoch_compiled = compile_bytes(&epoch_loader, "epoch-root", fault_root_wasm, CompileOptions::default()).await.expect("compile epoch");
+  let epoch_ctx = Context::new();
+  let (epoch_fiber, epoch_handle, _) = mount_compiled(&epoch_ctx, &epoch_loader, epoch_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let epoch_err = epoch_handle.call_service("sec", "spin", Vec::new()).await.expect_err("dep infinite loop must be interrupted by epoch");
+  assert!(matches!(epoch_err.trap_kind(), Some(WasmTrapKind::EpochInterrupted { .. })), "expected EpochInterrupted in dep, got: {epoch_err:?}");
+  epoch_fiber.dispose().await.expect("dispose epoch");
 
   // 4. forward_dep_func enforces max_host_calls metering across composed dependency calls.
   let metered_limits = WasmResourceLimits { max_host_calls: Some(0), ..WasmResourceLimits::default() };

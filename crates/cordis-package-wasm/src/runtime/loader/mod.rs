@@ -329,6 +329,23 @@ impl WasmPluginLoader {
   pub fn with_profile(profile: WasmResourceProfile) -> Result<Self, WasmHostError> {
     Self::new(WasmResourceLimits::from_profile(profile))
   }
+  /// Registers custom host WIT interfaces or functions on the loader's Wasmtime component linker.
+  ///
+  /// The hook runs on a cloned [`wasmtime::component::Linker<WasmStoreState>`] and resets the
+  /// loader's compiled-component cache so subsequent compilations link against the updated host
+  /// bindings.
+  pub fn with_linker_hook<F>(mut self, hook: F) -> Result<Self, WasmHostError>
+  where
+    F: FnOnce(&mut Linker<WasmStoreState>) -> wasmtime::Result<()>,
+  {
+    let mut linker = (*self.linker).clone();
+    hook(&mut linker).map_err(WasmHostError::Wasmtime)?;
+    self.linker = Arc::new(linker);
+    let cache_cap = lock(&self.component_cache).cap;
+    self.component_cache = Arc::new(Mutex::new(ComponentCache::with_capacity(cache_cap)));
+    self.in_flight = Arc::new(Mutex::new(HashMap::new()));
+    Ok(self)
+  }
   pub fn with_trusted_key(self, pk: MlDsa65PublicKey) -> Self {
     let mut next = (*read(&self.trust_store).0).clone();
     let _ = next.insert(pk);

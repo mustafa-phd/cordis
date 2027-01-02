@@ -1,7 +1,7 @@
 use super::{
   store::{HostHeapBudget, HostHeapReservation, WasmStoreState, charge_host_call},
   stream_core::ByteCapTracker,
-  wasi_cloud::{WasiCloudResourceGuard, blobstore_wit, drop_cloud_resource, lift_bounded_str, max_batch_items, push_cloud_resource, run_with_opt_timeout, run_with_timeout_err},
+  wasi_cloud::{WasiCloudResourceGuard, blobstore_wit, drop_cloud_resource, lift_bounded_str, max_batch_items, push_cloud_resource, reserve_host_heap, run_with_opt_timeout, run_with_timeout_err},
 };
 use crate::stores::{BLOB_STREAM_CHUNK_BYTES, BlobObjectId, BlobReadStream, BlobStore, BlobWriteStream};
 use cordis_core::lock::lock;
@@ -505,11 +505,17 @@ struct LazyBlobObjectId {
   object: WasmStr,
 }
 
-fn lift_object_id(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, id: &LazyBlobObjectId) -> wasmtime::Result<Result<BlobObjectId, String>> {
-  Ok(match (lift_bounded_str(store, &id.container, "blob container name")?, lift_bounded_str(store, &id.object, "blob object name")?) {
-    (Ok(container), Ok(object)) => Ok(BlobObjectId { container, object }),
-    (Err(e), _) | (_, Err(e)) => Err(e),
-  })
+fn lift_object_id(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, id: &LazyBlobObjectId) -> wasmtime::Result<Result<(BlobObjectId, HostHeapReservation), String>> {
+  let (container, mut res) = match lift_bounded_str(store, &id.container, "blob container name")? {
+    Ok(v) => v,
+    Err(e) => return Ok(Err(e)),
+  };
+  let (object, obj_res) = match lift_bounded_str(store, &id.object, "blob object name")? {
+    Ok(v) => v,
+    Err(e) => return Ok(Err(e)),
+  };
+  res.absorb(obj_res);
+  Ok(Ok((BlobObjectId { container, object }, res)))
 }
 
 fn resolve_store_and_container(state: &WasmStoreState, container: &str) -> Result<BlobStore, String> {
@@ -517,9 +523,17 @@ fn resolve_store_and_container(state: &WasmStoreState, container: &str) -> Resul
   state.blob_store.clone().ok_or_else(|| NO_STORE_ERR.to_owned())
 }
 
-fn resolve_container_handle(state: &WasmStoreState, res: &Resource<WasiBlobContainer>) -> wasmtime::Result<Result<(String, BlobStore), String>> {
-  let name = state.wasi_table.get(res)?.name.clone();
-  Ok(resolve_store_and_container(state, &name).map(|store| (name, store)))
+fn resolve_container_handle(state: &WasmStoreState, res: &Resource<WasiBlobContainer>) -> wasmtime::Result<Result<(String, BlobStore, HostHeapReservation), String>> {
+  let name_ref = state.wasi_table.get(res)?.name.as_str();
+  let store = match resolve_store_and_container(state, name_ref) {
+    Ok(s) => s,
+    Err(e) => return Ok(Err(e)),
+  };
+  let reservation = match reserve_host_heap(state, name_ref.len()) {
+    Ok(r) => r,
+    Err(e) => return Ok(Err(e)),
+  };
+  Ok(Ok((name_ref.to_owned(), store, reservation)))
 }
 
 fn push_container(state: &mut WasmStoreState, name: String) -> Result<Resource<WasiBlobContainer>, String> {
@@ -760,38 +774,55 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       ($name:literal, $metric:literal, |$s:ident, $c:ident, $o:ident| $body:expr) => {
         inst.func_wrap_async($name, |mut store, (this, obj): (Resource<WasiBlobContainer>, WasmStr)| {
           charge_async!(store, $metric);
-          let $o = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
-          let ($c, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+          let ($o, _obj_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
+          let ($c, bs, _cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
           let timeout = store.data().caller_context.limits.max_call_duration;
-          Box::new(async move { Ok((run_blob_blocking(bs, timeout, $metric, move |$s| $body).await,)) })
+          Box::new(async move {
+            let (_obj_res, _cname_res) = (_obj_res, _cname_res);
+            Ok((run_blob_blocking(bs, timeout, $metric, move |$s| $body).await,))
+          })
         })?;
       };
     }
     inst.func_wrap("[method]container.name", |mut store, (this,): (Resource<WasiBlobContainer>,)| {
       charge_sync!(store, "wasi:blobstore/container@0.2.0-draft.container.name");
-      let (name, _bs) = try_res_sync!(resolve_container_handle(store.data(), &this)?);
+      let (name, _bs, reservation) = try_res_sync!(resolve_container_handle(store.data(), &this)?);
+      store.data_mut().retain_lowering_reservation(reservation);
       Ok((Ok(name),))
     })?;
     inst.func_wrap_async("[method]container.info", |mut store, (this,): (Resource<WasiBlobContainer>,)| {
       let metric = "wasi:blobstore/container@0.2.0-draft.container.info";
       charge_async!(store, metric);
-      let (name, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let (name, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
       let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
-        let res = run_blob_blocking(bs, timeout, metric, move |s| s.get_container_info(&name)).await.map(|m| ContainerMetadata { name: m.name, created_at: m.created_at });
-        Ok((res,))
+        let res = run_blob_blocking(bs, timeout, metric, move |s| s.get_container_info(&name)).await;
+        drop(cname_res);
+        match res {
+          Ok(m) => match reserve_host_heap(store.data(), m.name.len()) {
+            Ok(res) => {
+              store.data_mut().retain_lowering_reservation(res);
+              Ok((Ok(ContainerMetadata { name: m.name, created_at: m.created_at }),))
+            }
+            Err(err) => Ok((Err(err),)),
+          },
+          Err(err) => Ok((Err(err),)),
+        }
       })
     })?;
     inst.func_wrap_async("[method]container.get-data", |mut store, (this, obj, start, end): (Resource<WasiBlobContainer>, WasmStr, u64, u64)| {
       let metric = "wasi:blobstore/container@0.2.0-draft.container.get-data";
       charge_async!(store, metric);
-      let obj_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
-      let (cname, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let (obj_name, obj_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
+      let (cname, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
       let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
-        let reader = match run_blob_blocking(bs, timeout, metric, move |s| s.open_read(&cname, &obj_name, start, end)).await {
-          Ok(r) => r,
-          Err(err) => return Ok((Err(err),)),
+        let reader = {
+          let (_obj_res, _cname_res) = (obj_res, cname_res);
+          match run_blob_blocking(bs, timeout, metric, move |s| s.open_read(&cname, &obj_name, start, end)).await {
+            Ok(r) => r,
+            Err(err) => return Ok((Err(err),)),
+          }
         };
         Ok((push_incoming_value(store.data_mut(), reader),))
       })
@@ -799,11 +830,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("[method]container.write-data", |mut store, (this, obj, out): (Resource<WasiBlobContainer>, WasmStr, Resource<WasiBlobOutgoingValue>)| {
       let metric = "wasi:blobstore/container@0.2.0-draft.container.write-data";
       charge_async!(store, metric);
-      let obj_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
-      let (cname, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let (obj_name, obj_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
+      let (cname, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
       let out_state = Arc::clone(&try_trap_async!(store.data().wasi_table.get(&out)).state);
       let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
+        let (_obj_res, _cname_res) = (obj_res, cname_res);
         let res = run_blob_blocking(bs, timeout, metric, move |s| {
           let writer = s.begin_write(&cname, &obj_name)?;
           lock(&out_state).bind_writer(writer, s)
@@ -815,12 +847,15 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("[method]container.list-objects", |mut store, (this,): (Resource<WasiBlobContainer>,)| {
       let metric = "wasi:blobstore/container@0.2.0-draft.container.list-objects";
       charge_async!(store, metric);
-      let (cname, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let (cname, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
       let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
-        let names = match run_blob_blocking(bs, timeout, metric, move |s| s.list_objects(&cname)).await {
-          Ok(n) => n,
-          Err(err) => return Ok((Err(err),)),
+        let names = {
+          let _cname_res = cname_res;
+          match run_blob_blocking(bs, timeout, metric, move |s| s.list_objects(&cname)).await {
+            Ok(n) => n,
+            Err(err) => return Ok((Err(err),)),
+          }
         };
         Ok((push_name_stream(store.data_mut(), names),))
       })
@@ -845,16 +880,15 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           break;
         };
         let item = try_trap_async!(item);
-        let s = try_res_async!(try_trap_async!(lift_bounded_str(&store, &item, "blob object name")));
+        let (s, s_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &item, "blob object name")));
         if let Err(m) = cap.try_advance(s.len()) {
           ready_ret!(Ok((Err(format!("delete-objects payload exceeds maximum allowed ({m} bytes)")),)));
         }
-        if !heap_reservation.try_grow(s.len()) {
-          ready_ret!(Ok((Err(HOST_HEAP_BUDGET_ERR.to_owned()),)));
-        }
+        heap_reservation.absorb(s_res);
         names.push(s);
       }
-      let (cname, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let (cname, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      heap_reservation.absorb(cname_res);
       let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
         let _heap_reservation = heap_reservation;
@@ -862,15 +896,37 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       })
     })?;
     wrap_container_obj_op!("[method]container.has-object", "wasi:blobstore/container@0.2.0-draft.container.has-object", |s, c, o| s.has_object(&c, &o));
-    wrap_container_obj_op!("[method]container.object-info", "wasi:blobstore/container@0.2.0-draft.container.object-info", |s, c, o| {
-      s.object_info(&c, &o).map(|m| ObjectMetadata { name: m.name, container: m.container, created_at: m.created_at, size: m.size })
-    });
+    inst.func_wrap_async("[method]container.object-info", |mut store, (this, obj): (Resource<WasiBlobContainer>, WasmStr)| {
+      let metric = "wasi:blobstore/container@0.2.0-draft.container.object-info";
+      charge_async!(store, metric);
+      let (obj_name, obj_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &obj, "blob object name")));
+      let (cname, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let timeout = store.data().caller_context.limits.max_call_duration;
+      Box::new(async move {
+        let res = run_blob_blocking(bs, timeout, metric, move |s| s.object_info(&cname, &obj_name)).await;
+        drop(obj_res);
+        drop(cname_res);
+        match res {
+          Ok(m) => match reserve_host_heap(store.data(), m.name.len().saturating_add(m.container.len())) {
+            Ok(res) => {
+              store.data_mut().retain_lowering_reservation(res);
+              Ok((Ok(ObjectMetadata { name: m.name, container: m.container, created_at: m.created_at, size: m.size }),))
+            }
+            Err(err) => Ok((Err(err),)),
+          },
+          Err(err) => Ok((Err(err),)),
+        }
+      })
+    })?;
     inst.func_wrap_async("[method]container.clear", |mut store, (this,): (Resource<WasiBlobContainer>,)| {
       let metric = "wasi:blobstore/container@0.2.0-draft.container.clear";
       charge_async!(store, metric);
-      let (cname, bs) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
+      let (cname, bs, cname_res) = try_res_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
       let timeout = store.data().caller_context.limits.max_call_duration;
-      Box::new(async move { Ok((run_blob_blocking(bs, timeout, metric, move |s| s.clear(&cname)).await,)) })
+      Box::new(async move {
+        let _cname_res = cname_res;
+        Ok((run_blob_blocking(bs, timeout, metric, move |s| s.clear(&cname)).await,))
+      })
     })?;
     inst.func_wrap("[method]stream-object-names.read-stream-object-names", |mut store, (this, len): (Resource<WasiBlobObjectNameStream>, u64)| {
       charge_sync!(store, "wasi:blobstore/container@0.2.0-draft.stream-object-names.read-stream-object-names");
@@ -909,12 +965,14 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       ($name:literal, $metric:literal, $op:ident) => {
         inst.func_wrap_async($name, |mut store, (name,): (WasmStr,)| {
           charge_async!(store, $metric);
-          let cname = try_res_async!(try_trap_async!(lift_bounded_str(&store, &name, "blob container name")));
+          let (cname, cname_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &name, "blob container name")));
           let bs = try_res_async!(resolve_store_and_container(store.data(), &cname));
           let timeout = store.data().caller_context.limits.max_call_duration;
           let cname_bg = cname.clone();
           Box::new(async move {
-            if let Err(err) = run_blob_blocking(bs, timeout, $metric, move |s| s.$op(&cname_bg)).await {
+            let res = run_blob_blocking(bs, timeout, $metric, move |s| s.$op(&cname_bg)).await;
+            drop(cname_res);
+            if let Err(err) = res {
               return Ok((Err(err),));
             }
             Ok((push_container(store.data_mut(), cname),))
@@ -926,10 +984,13 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       ($name:literal, $metric:literal, $op:ident) => {
         inst.func_wrap_async($name, |mut store, (name,): (WasmStr,)| {
           charge_async!(store, $metric);
-          let cname = try_res_async!(try_trap_async!(lift_bounded_str(&store, &name, "blob container name")));
+          let (cname, cname_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &name, "blob container name")));
           let bs = try_res_async!(resolve_store_and_container(store.data(), &cname));
           let timeout = store.data().caller_context.limits.max_call_duration;
-          Box::new(async move { Ok((run_blob_blocking(bs, timeout, $metric, move |s| s.$op(&cname)).await,)) })
+          Box::new(async move {
+            let _cname_res = cname_res;
+            Ok((run_blob_blocking(bs, timeout, $metric, move |s| s.$op(&cname)).await,))
+          })
         })?;
       };
     }
@@ -937,12 +998,15 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       ($name:literal, $metric:literal, $op:ident) => {
         inst.func_wrap_async($name, |mut store, (src, dest): (LazyBlobObjectId, LazyBlobObjectId)| {
           charge_async!(store, $metric);
-          let src_id = try_res_async!(try_trap_async!(lift_object_id(&store, &src)));
-          let dest_id = try_res_async!(try_trap_async!(lift_object_id(&store, &dest)));
+          let (src_id, src_res) = try_res_async!(try_trap_async!(lift_object_id(&store, &src)));
+          let (dest_id, dest_res) = try_res_async!(try_trap_async!(lift_object_id(&store, &dest)));
           try_res_async!(store.data().caller_context.check_blob_container(&src_id.container));
           let bs = try_res_async!(resolve_store_and_container(store.data(), &dest_id.container));
           let timeout = store.data().caller_context.limits.max_call_duration;
-          Box::new(async move { Ok((run_blob_blocking(bs, timeout, $metric, move |s| s.$op(&src_id, &dest_id)).await,)) })
+          Box::new(async move {
+            let (_src_res, _dest_res) = (src_res, dest_res);
+            Ok((run_blob_blocking(bs, timeout, $metric, move |s| s.$op(&src_id, &dest_id)).await,))
+          })
         })?;
       };
     }

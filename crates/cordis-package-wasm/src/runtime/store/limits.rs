@@ -225,7 +225,7 @@ impl HostHeapReservation {
       true
     }
   }
-  #[cfg(feature = "wasi-http")]
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(in crate::runtime) fn absorb(&mut self, other: Self) {
     let mut other = other;
     debug_assert!(Arc::ptr_eq(&self.budget.used, &other.budget.used));

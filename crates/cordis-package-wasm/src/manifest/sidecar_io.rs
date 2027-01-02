@@ -1,6 +1,6 @@
 use super::{
   DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv,
-  signature::{MAX_TUF_METADATA_BYTES, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufMetadataBundle, WasmSignedEnvelope, decode_wasm_envelope},
+  signature::{TufMetadataBundle, WasmSignedEnvelope, decode_wasm_envelope},
 };
 use crate::{
   abi::decode_postcard,
@@ -147,6 +147,23 @@ pub fn read_confined_wasm_provenance(wasm_path: &Path, base_dir: Option<&Path>, 
   let io = WasmIoAnchor::open(wasm_path, base_dir, "provenance", "wasm base directory")?;
   io.read_optional_file(&crate::signature::wasm_provenance_sidecar_path(io.target_path()), max_bytes, "provenance")
 }
+/// Reads optional `timestamp.postcard`, `snapshot.postcard`, and `targets.postcard` TUF metadata
+/// files from `metadata_dir` (or adjacent to `wasm_path` when `metadata_dir` is `None`) using a
+/// symlink-confined `CapDir` anchor, setting `target_path` from `wasm_path`'s file name.
+///
+/// Returns `Ok(None)` when none of the three files exist, or `Err(WasmHostError::IntegrityMismatch)`
+/// on partial, symlinked, non-regular, oversized, or unreadable metadata files.
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+pub fn read_confined_wasm_tuf_bundle_in_dir(wasm_path: &Path, metadata_dir: Option<&Path>) -> Result<Option<TufMetadataBundle>, WasmHostError> {
+  let dir = metadata_dir.unwrap_or_else(|| cordis_fs::parent_dir_or_dot(wasm_path));
+  let Some(mut bundle) = super::signature::discover_tuf_bundle_in_dir(dir)? else {
+    return Ok(None);
+  };
+  if let Some(fname) = wasm_path.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+    bundle = bundle.with_target_path(fname);
+  }
+  Ok(Some(bundle))
+}
 /// Reads optional `timestamp.postcard`, `snapshot.postcard`, and `targets.postcard` TUF sidecar
 /// files adjacent to `wasm_path` using a symlink-confined `CapDir` anchor.
 ///
@@ -154,52 +171,7 @@ pub fn read_confined_wasm_provenance(wasm_path: &Path, base_dir: Option<&Path>, 
 /// on partial, symlinked, non-regular, oversized, or unreadable sidecars.
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub fn read_confined_wasm_tuf_bundle(wasm_path: &Path) -> Result<Option<TufMetadataBundle>, WasmHostError> {
-  let dir = cordis_fs::parent_dir_or_dot(wasm_path);
-  let anchor = match open_dir_nofollow(dir) {
-    Ok(d) => d,
-    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-    Err(e) => {
-      return Err(WasmHostError::IntegrityMismatch { plugin_name: dir.display().to_string(), reason: format!("failed to open TUF metadata directory {}: {e}", dir.display()) });
-    }
-  };
-  let read_sidecar = |filename: &str| -> Result<Option<Vec<u8>>, WasmHostError> {
-    let rel = Path::new(filename);
-    let display = dir.join(filename);
-    match open_file_nofollow_in_dir(&anchor, rel, SafeOpenOptions::read_only()) {
-      Ok(file) => {
-        let meta =
-          file.metadata().map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("failed to inspect TUF metadata {}: {e}", display.display()) })?;
-        if !meta.is_file() {
-          return Err(WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("TUF metadata path {} is not a regular file", display.display()) });
-        }
-        read_open_regular_file_bounded(file, &display, MAX_TUF_METADATA_BYTES)
-          .map(Some)
-          .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("failed to read TUF metadata {}: {e}", display.display()) })
-      }
-      Err(e) if is_symlink_io_error(&e, &anchor, rel) => {
-        Err(WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("refusing symlinked TUF metadata file {}", display.display()) })
-      }
-      Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-      Err(e) => Err(WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("failed to read TUF metadata {}: {e}", display.display()) }),
-    }
-  };
-  let ts = read_sidecar(TUF_TIMESTAMP_FILENAME)?;
-  let snap = read_sidecar(TUF_SNAPSHOT_FILENAME)?;
-  let tgt = read_sidecar(TUF_TARGETS_FILENAME)?;
-  match (ts, snap, tgt) {
-    (None, None, None) => Ok(None),
-    (Some(ts), Some(snap), Some(tgt)) => {
-      let mut bundle = TufMetadataBundle::new(ts, snap, tgt);
-      if let Some(fname) = wasm_path.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
-        bundle = bundle.with_target_path(fname);
-      }
-      Ok(Some(bundle))
-    }
-    _ => Err(WasmHostError::IntegrityMismatch {
-      plugin_name: dir.display().to_string(),
-      reason: format!("incomplete TUF metadata bundle in {}: expected {TUF_TIMESTAMP_FILENAME}, {TUF_SNAPSHOT_FILENAME}, and {TUF_TARGETS_FILENAME}", dir.display()),
-    }),
-  }
+  read_confined_wasm_tuf_bundle_in_dir(wasm_path, None)
 }
 /// Reads optional `.wasm.sig` and sidecar manifest bytes for `wasm_path` under a single `CapDir`
 /// anchor when `base_dir` is provided (or leaf-nofollow when unconfined), without opening or

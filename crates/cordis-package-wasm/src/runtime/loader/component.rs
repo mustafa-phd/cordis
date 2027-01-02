@@ -1,6 +1,17 @@
 use super::*;
 impl WasmPluginLoader {
-  fn revalidate_compiled_dependencies(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore) -> Result<(), WasmHostError> {
+  fn current_tuf_state(&self, policy: &TufFreshnessPolicy, plugin_name: &str) -> Result<TufMetadataState, WasmHostError> {
+    let mut guard = lock(&self.tuf_state);
+    if let Some(state_path) = policy.state_path.as_deref() {
+      let disk_state = load_tuf_state(state_path)
+        .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("failed to load persisted TUF state {}: {e}", state_path.display()) })?;
+      let merged = crate::signature::merge_tuf_states(&guard, &disk_state)
+        .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("failed to merge persisted TUF state {}: {e}", state_path.display()) })?;
+      *guard = merged;
+    }
+    Ok(guard.clone())
+  }
+  fn revalidate_compiled_dependencies(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore, tuf_state: Option<&TufMetadataState>) -> Result<(), WasmHostError> {
     if compiled.dependencies.is_empty() {
       return Ok(());
     }
@@ -44,7 +55,11 @@ impl WasmPluginLoader {
           self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, None);
           return Err(WasmHostError::IntegrityMismatch { plugin_name: dep.name.clone(), reason: "TUF freshness policy is configured but cached dependency has no verified TUF metadata".into() });
         };
-        if let Err(err) = tuf_meta.revalidate_at(trust_store, tuf_policy, &dep.name, now) {
+        let state = match tuf_state {
+          Some(s) => s,
+          None => &self.current_tuf_state(tuf_policy, &dep.name)?,
+        };
+        if let Err(err) = tuf_meta.revalidate_at(trust_store, tuf_policy, state, &dep.name, now) {
           self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, None);
           return Err(err);
         }
@@ -54,7 +69,8 @@ impl WasmPluginLoader {
   }
   pub(super) fn build_component_from_compiled(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions, precomputed_manifest_digest: Option<Blake3Hash>) -> Result<Component, WasmHostError> {
     let (trust_store, current_gen) = self.load_trust_store();
-    self.revalidate_compiled_dependencies(&mut compiled, &trust_store)?;
+    let current_tuf_state = self.tuf_policy.as_deref().map(|p| self.current_tuf_state(p, compiled.name())).transpose()?;
+    self.revalidate_compiled_dependencies(&mut compiled, &trust_store, current_tuf_state.as_ref())?;
     let deps_all_signed = compiled.dependencies.iter().all(|d| d.signer_key_id.is_some());
     let (inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema) = if let Some(mut m) = options.manifest {
       let (digest, trimmed_m_name) = (compiled.root_digest, m.name.trim());
@@ -120,7 +136,11 @@ impl WasmPluginLoader {
         self.record_ledger_event("wasm.rejected", compiled.name(), compiled.root_digest, None);
         return Err(WasmHostError::IntegrityMismatch { plugin_name: compiled.name().to_owned(), reason: "TUF freshness policy is configured but cached plugin has no verified TUF metadata".into() });
       };
-      if let Err(err) = tuf_meta.revalidate_at(&trust_store, tuf_policy, compiled.name(), self.now_unix_secs()?) {
+      let state = match current_tuf_state.as_ref() {
+        Some(s) => s,
+        None => &self.current_tuf_state(tuf_policy, compiled.name())?,
+      };
+      if let Err(err) = tuf_meta.revalidate_at(&trust_store, tuf_policy, state, compiled.name(), self.now_unix_secs()?) {
         self.record_ledger_event("wasm.rejected", compiled.name(), compiled.root_digest, None);
         return Err(err);
       }

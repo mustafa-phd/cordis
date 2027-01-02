@@ -2729,3 +2729,86 @@ async fn fs_rpc_zero_length_read_file_range_rejects_non_files() {
     assert!(link_err.contains("escapes") || link_err.contains("symlink"), "unexpected symlink error: {link_err}");
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn warm_checkout_with_idle_ttl_reuses_before_expiry_and_evicts_after_expiry() {
+  let counter_wasm = compile_plugin(
+    "ttl-counter",
+    PluginSpec {
+      defs: "(global $n (mut i32) (i32.const 0))",
+      on_call: "(global.set $n (i32.add (global.get $n) (i32.const 1))) (i32.store (i32.const 256) (global.get $n)) (i32.store8 (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (i32.const 256)) (i32.store (i32.const 520) (i32.const 4)) (i32.const 512)",
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits { idle_ttl: Some(Duration::from_secs(10)), max_concurrent_instances: Some(1), ..Default::default() });
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "ttl-counter", counter_wasm, Inject::default(), None, None).await;
+
+  assert_eq!(handle.call_service("s", "inc", vec![]).await.unwrap(), 1u32.to_le_bytes().to_vec());
+  tokio::time::advance(Duration::from_secs(5)).await;
+  assert_eq!(handle.call_service("s", "inc", vec![]).await.unwrap(), 2u32.to_le_bytes().to_vec(), "unexpired instance must be reused on warm fast path");
+  tokio::time::advance(Duration::from_secs(15)).await;
+  assert_eq!(handle.call_service("s", "inc", vec![]).await.unwrap(), 1u32.to_le_bytes().to_vec(), "expired instance must be evicted and replaced");
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_wit_linker_hook_registers_host_interface_and_propagates_errors() {
+  use crate::common_wat::OK_UNIT_WAT;
+  use cordis_package_wasm::WasmStoreState;
+  // 1. Hook error propagates as WasmHostError::Wasmtime.
+  let hook_err = WasmPluginLoader::with_defaults().unwrap().with_linker_hook(|_| Err(wasmtime::Error::msg("custom hook failure"))).err().expect("linker hook error must propagate");
+  assert!(matches!(hook_err, WasmHostError::Wasmtime(_)), "expected WasmHostError::Wasmtime, got: {hook_err:?}");
+
+  // 2. Register custom WIT interface `acme:custom/math@0.1.0` with `add-with-plugin-len`.
+  let loader = permissive_loader(WasmResourceLimits::default())
+    .with_linker_hook(|linker| {
+      let mut inst = linker.instance("acme:custom/math@0.1.0")?;
+      inst.func_wrap("add-with-plugin-len", |store: wasmtime::StoreContextMut<'_, WasmStoreState>, (a, b): (u32, u32)| {
+        let name_len = u32::try_from(store.data().plugin_name().len()).unwrap_or(0);
+        Ok((a.wrapping_add(b).wrapping_add(name_len),))
+      })?;
+      Ok(())
+    })
+    .expect("register custom WIT interface");
+
+  let wat = format!(
+    r#"(component
+      (import "acme:custom/math@0.1.0" (instance $custom
+        (export "add-with-plugin-len" (func (param "a" u32) (param "b" u32) (result u32)))
+      ))
+      (alias export $custom "add-with-plugin-len" (func $add_fn))
+      (core func $c_add (canon lower (func $add_fn)))
+      {mem}
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "c" "add" (func $add (param i32 i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {ok})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (i32.store (i32.const 256) (call $add (i32.const 10) (i32.const 25)))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "c" (instance (export "add" (func $c_add))))
+      ))
+      {lifts}
+    )"#,
+    mem = mem_mod_wat(1, 1024, ""),
+    ok = OK_UNIT_WAT,
+    lifts = GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let wasm = wat::parse_str(&wat).expect("parse custom WIT component");
+
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "custom-wit", wasm, Inject::default(), None, None).await;
+  // 10 + 25 + "custom-wit".len() (10) == 45.
+  assert_eq!(handle.call_service("math", "run", vec![]).await.unwrap(), 45u32.to_le_bytes().to_vec());
+  fiber.dispose().await.unwrap();
+}

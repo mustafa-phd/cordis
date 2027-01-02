@@ -820,3 +820,99 @@ fn tuf_freshness_auto_discovers_sidecars_for_bare_relative_path_without_module_r
     String::from_utf8_lossy(&output.stderr),
   );
 }
+
+#[tokio::test]
+async fn tuf_cached_revalidation_rejects_rollback_and_honors_delegated_target_paths() {
+  use cordis_integrity::PathDelegation;
+  use cordis_package_wasm::ComponentOptions;
+
+  let fx = TufFixture::new();
+  let dir = TempDir::new("tuf-cached-rollback-delegation");
+  let state_path = dir.join("tuf-state.postcard");
+  let wasm = build_static_plugin_wasm(b"tuf-cached-rollback", b"ev");
+
+  // 1. Add a path delegation restricting targets signer to `plugins/*`.
+  let mut delegated_trust = fx.trust.clone();
+  delegated_trust.add_delegation(PathDelegation::new("plugins-team", KeyRoles::TARGETS, vec![fx.tgt_kp.public_key().key_id()], vec!["plugins/*".into()], true).unwrap()).unwrap();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(delegated_trust)
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+
+  let bundle_v1 = fx.build_bundle("plugins/alpha.wasm", &wasm, (1, 1, 1), (9_000, 9_000, 9_000));
+  let compiled_v1 = loader
+    .compile(WasmSource::bytes("plugins/alpha.wasm", wasm.clone()), CompileOptions::default().with_tuf_metadata(bundle_v1))
+    .await
+    .expect("delegated target path must compile")
+    .expect("compiled v1");
+
+  // Revalidating cached plugin on an authorized delegated path must succeed.
+  loader.into_component(compiled_v1.clone(), ComponentOptions::default()).expect("delegated target revalidation must pass");
+
+  // 2. Advance persisted TUF state to v2 via a second loader sharing state_path; cached v1 must be rejected as a rollback!
+  let loader_v2 = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+  let bundle_v2 = fx.build_bundle("plugins/alpha.wasm", &wasm, (2, 2, 2), (9_000, 9_000, 9_000));
+  let compiled_v2 =
+    loader_v2.compile(WasmSource::bytes("plugins/alpha.wasm", wasm), CompileOptions::default().with_tuf_metadata(bundle_v2)).await.expect("v2 compile must succeed").expect("compiled v2");
+
+  // Original loader (even though its in-memory state was v1) merges persisted disk state v2 and rejects cached v1!
+  let rb_err = loader.into_component(compiled_v1, ComponentOptions::default()).err().expect("cached v1 plugin must fail rollback check after state advances to v2");
+  assert!(matches!(unwrap_err_inner(&rb_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("rolls back")), "expected rollback IntegrityMismatch, got: {rb_err}");
+
+  // 3. Restricting TrustStore delegation to a non-matching path (`other/*`) must reject cached v2 revalidation.
+  let mut mismatched_trust = fx.trust.clone();
+  mismatched_trust.add_delegation(PathDelegation::new("other-team", KeyRoles::TARGETS, vec![fx.tgt_kp.public_key().key_id()], vec!["other/*".into()], true).unwrap()).unwrap();
+  loader_v2.replace_trust_store(mismatched_trust);
+  let del_err = loader_v2.into_component(compiled_v2, ComponentOptions::default()).err().expect("cached plugin with revoked/re-scoped delegation must fail");
+  assert!(matches!(unwrap_err_inner(&del_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("threshold")), "expected delegation threshold IntegrityMismatch, got: {del_err}");
+}
+
+#[tokio::test]
+async fn tuf_policy_metadata_dir_outside_module_root_and_sidecar_helper() {
+  use cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_tuf_bundle_in_dir;
+
+  let fx = TufFixture::new();
+  let parent = TempDir::new("tuf-external-meta-dir");
+  let module_root = parent.join("plugins");
+  let external_meta = parent.join("tuf-meta");
+  let state_path = parent.join("tuf-state.postcard");
+  std::fs::create_dir_all(&module_root).unwrap();
+  std::fs::create_dir_all(&external_meta).unwrap();
+
+  let wasm = build_static_plugin_wasm(b"tuf-ext-meta", b"ev");
+  let wasm_path = module_root.join("ext-plugin.wasm");
+  std::fs::write(&wasm_path, &wasm).unwrap();
+
+  let bundle = fx.build_bundle("ext-plugin.wasm", &wasm, (1, 1, 1), (9_000, 9_000, 9_000));
+  std::fs::write(external_meta.join(TUF_TIMESTAMP_FILENAME), &bundle.timestamp_bytes).unwrap();
+  std::fs::write(external_meta.join(TUF_SNAPSHOT_FILENAME), &bundle.snapshot_bytes).unwrap();
+  std::fs::write(external_meta.join(TUF_TARGETS_FILENAME), &bundle.targets_bytes).unwrap();
+
+  // Host-configured metadata_dir outside module_root must succeed without failing module_root confinement.
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_module_root(&module_root)
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_metadata_dir(&external_meta).with_state_path(&state_path))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+
+  let compiled = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.expect("compile with external metadata_dir must succeed").expect("compiled");
+  assert_eq!(compiled.digest(), blake3_hash(&wasm));
+
+  // Sidecar helper with explicit metadata_dir reads the bundle and attaches target_path from wasm_path.
+  let read_bundle = read_confined_wasm_tuf_bundle_in_dir(&wasm_path, Some(&external_meta)).expect("sidecar helper must read external metadata_dir").expect("bundle present");
+  assert_eq!(read_bundle.target_path.as_deref(), Some("ext-plugin.wasm"));
+  assert_eq!(read_bundle.targets_bytes, bundle.targets_bytes);
+}

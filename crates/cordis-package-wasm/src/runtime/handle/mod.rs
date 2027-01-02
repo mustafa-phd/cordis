@@ -100,16 +100,15 @@ impl WasmPluginHandle {
     contextualize_wasmtime_error(plugin_name, stage, Some(label), &host.factory.spec.limits, err, ex)
   }
   #[inline]
-  fn try_checkout_fast<'a, 'b, L>(&'b self, stage: WasmLifecycleStage, label: &L) -> Result<Option<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>>, WasmHostError>
+  fn try_checkout_fast_with_permit<'a, P, L>(
+    &self, stage: WasmLifecycleStage, label: &L, try_acq: impl FnOnce() -> Result<P, tokio::sync::TryAcquireError>,
+  ) -> Result<Option<CheckedOutInstance<P>>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
-    if self.host.factory.spec.limits.idle_ttl.is_some() {
-      return Ok(None);
-    }
     let fiber_id = self.host.resources.fiber_id();
     let next_stack = try_push_active_plugin_fiber(fiber_id).map_err(|d| self.reentrant_err(stage, label().as_ref(), fiber_id, d))?;
-    let permit = match self.host.permits.try_acquire() {
+    let permit = match try_acq() {
       Ok(permit) => permit,
       Err(tokio::sync::TryAcquireError::Closed) => return Err(self.state_err(stage, label().as_ref(), "disposed")),
       Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
@@ -120,8 +119,33 @@ impl WasmPluginHandle {
     if self.host.factory.aborted.load(Ordering::Acquire) {
       return Err(self.state_err(stage, label().as_ref(), "aborted"));
     }
-    let Some(live) = lock(&self.host.idle).pop_back() else { return Ok(None) };
+    let live = {
+      let mut idle = lock(&self.host.idle);
+      if self.host.factory.spec.limits.idle_ttl.is_some() {
+        let now = tokio::time::Instant::now();
+        if idle.front().is_some_and(|inst| inst.is_idle_expired(now)) {
+          return Ok(None);
+        }
+      }
+      let Some(live) = idle.pop_back() else { return Ok(None) };
+      live
+    };
     Ok(Some(CheckedOutInstance { live, permit, next_stack, deadline: None, dispose_rx: None }))
+  }
+  #[inline]
+  fn try_checkout_fast<'a, 'b, L>(&'b self, stage: WasmLifecycleStage, label: &L) -> Result<Option<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>>, WasmHostError>
+  where
+    L: Fn() -> Cow<'a, str>,
+  {
+    self.try_checkout_fast_with_permit(stage, label, || self.host.permits.try_acquire())
+  }
+  #[cfg(feature = "wasi-http")]
+  #[inline]
+  fn try_checkout_fast_owned<'a, L>(&self, stage: WasmLifecycleStage, label: &L) -> Result<Option<CheckedOutInstance<tokio::sync::OwnedSemaphorePermit>>, WasmHostError>
+  where
+    L: Fn() -> Cow<'a, str>,
+  {
+    self.try_checkout_fast_with_permit(stage, label, || Arc::clone(&self.host.permits).try_acquire_owned())
   }
   async fn checkout_instance_with_permit<'a, P, F, L>(
     &self, stage: WasmLifecycleStage, label: &L, wasi_overrides: Option<WasiCommandInput>, try_acq: impl FnOnce() -> Result<P, tokio::sync::TryAcquireError>, acq: impl FnOnce() -> F,
@@ -283,7 +307,7 @@ impl WasmPluginHandle {
     let CheckinMeta { hops, started, initial_fuel, timeout } = meta;
     let (expired, discarded) = Self::checkin_sync(host, live, permit, hops, started, initial_fuel);
     if !expired.is_empty() || discarded.is_some() {
-      Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx).await;
+      Box::pin(Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx)).await;
     }
   }
   async fn run_invocation<'a, T, R, L, F, Post>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F, post: Post) -> Result<R, WasmHostError>
@@ -302,45 +326,42 @@ impl WasmPluginHandle {
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
     Post: FnOnce(&mut LivePluginInstance, T, &ReentrantSlot) -> Result<R, WasmHostError>,
   {
-    Box::pin(async move {
-      let timeout = self.host.factory.spec.limits.max_call_duration;
-      let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = if wasi_overrides.is_none() {
-        match self.try_checkout_fast(stage, &label)? {
-          Some(checked_out) => checked_out,
-          None => self.checkout_instance_slow(stage, &label, None).await?,
-        }
-      } else {
-        self.checkout_instance_slow(stage, &label, wasi_overrides).await?
-      };
-      let initial_fuel =
-        live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
-      let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
-      let reentrant_slot = next_stack.reentrant_slot();
-      let call_outcome =
-        race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, f(&mut live))).await;
-      let result = match call_outcome {
-        None => return Err(self.state_err(stage, label().as_ref(), "disposed")),
-        Some(Ok(res)) => res,
-        Some(Err(dur)) => {
-          let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-          Self::record_obs(&self.host, &live, started, initial_fuel, true);
-          return Err(self.timeout_err(stage, label().as_ref(), dur));
-        }
-      };
-      let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-      match result.and_then(|val| fuel_res.map(|()| val)) {
-        Ok(val) => {
-          let out = post(&mut live, val, &reentrant_slot);
-          Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, CheckinMeta { hops, started, initial_fuel, timeout }, &mut deadline, &mut dispose_rx).await;
-          out
-        }
-        Err(err) => {
-          Self::record_obs(&self.host, &live, started, initial_fuel, false);
-          Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err))
-        }
+    let timeout = self.host.factory.spec.limits.max_call_duration;
+    let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = if wasi_overrides.is_none() {
+      match self.try_checkout_fast(stage, &label)? {
+        Some(checked_out) => checked_out,
+        None => Box::pin(self.checkout_instance_slow(stage, &label, None)).await?,
       }
-    })
-    .await
+    } else {
+      Box::pin(self.checkout_instance_slow(stage, &label, wasi_overrides)).await?
+    };
+    let initial_fuel =
+      live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
+    let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
+    let reentrant_slot = next_stack.reentrant_slot();
+    let call_outcome =
+      race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, f(&mut live))).await;
+    let result = match call_outcome {
+      None => return Err(self.state_err(stage, label().as_ref(), "disposed")),
+      Some(Ok(res)) => res,
+      Some(Err(dur)) => {
+        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+        Self::record_obs(&self.host, &live, started, initial_fuel, true);
+        return Err(self.timeout_err(stage, label().as_ref(), dur));
+      }
+    };
+    let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+    match result.and_then(|val| fuel_res.map(|()| val)) {
+      Ok(val) => {
+        let out = post(&mut live, val, &reentrant_slot);
+        Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, CheckinMeta { hops, started, initial_fuel, timeout }, &mut deadline, &mut dispose_rx).await;
+        out
+      }
+      Err(err) => {
+        Self::record_obs(&self.host, &live, started, initial_fuel, false);
+        Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err))
+      }
+    }
   }
   async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where
@@ -601,7 +622,10 @@ impl WasmPluginHandle {
             Ok(Ok(())) => Ok(Some(0)),
             Ok(Err(())) => Ok(Some(1)),
             Err(err) => match err.downcast_ref::<wasmtime_wasi::I32Exit>() {
-              Some(exit) => Ok(Some(exit.0)),
+              Some(exit) => {
+                live.unwound = true;
+                Ok(Some(exit.0))
+              }
               None => Err(err),
             },
           }
@@ -653,7 +677,11 @@ impl WasmPluginHandle {
     let (stage, label_str) = (WasmLifecycleStage::Call, "wasi:http/incoming-handler.handle");
     let (err_ctx, timeout) = (|| WasmErrorContext::new(&*self.plugin_name, stage).with_event(label_str), self.host.factory.spec.limits.max_call_duration);
     let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
-    let CheckedOutInstance { mut live, permit, next_stack, deadline, dispose_rx } = self.checkout_instance_owned(stage, &|| Cow::Borrowed(label_str)).await?;
+    let label = || Cow::Borrowed(label_str);
+    let CheckedOutInstance { mut live, permit, next_stack, deadline, dispose_rx } = match self.try_checkout_fast_owned(stage, &label)? {
+      Some(checked_out) => checked_out,
+      None => self.checkout_instance_owned(stage, &label).await?,
+    };
     if live.bindings.wasi_http_proxy.is_none() {
       let mut idle = lock(&self.host.idle);
       if idle.len() < self.host.max_concurrent {
