@@ -337,6 +337,7 @@ async fn concurrent_confined_reads_and_eviction_churn_never_resurrect_detached_w
 #[cfg(unix)]
 #[tokio::test]
 async fn indexed_clock_ring_eviction_and_trie_descendant_invalidation_under_high_churn() {
+  let _hub_guard = watch_hub_lock().read().await;
   let tmp = TempDir::new_canonical("watch-cache-o1-ring-trie");
   let base = tmp.path();
   let branch = base.join("branch");
@@ -473,6 +474,7 @@ async fn global_root_watch_hub_shares_single_inotify_across_200_confined_roots_a
 #[ignore = "invoked by global_root_watch_hub_closes_inotify_fd_synchronously_on_last_drop"]
 #[tokio::test]
 async fn global_root_watch_hub_zero_fd_child_helper() {
+  let _hub_guard = watch_hub_lock().read().await;
   assert!(std::env::var_os("CORDIS_FS_ROOT_HUB_FD_CHILD").is_some(), "global_root_watch_hub_zero_fd_child_helper requires CORDIS_FS_ROOT_HUB_FD_CHILD=1");
   assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads initially");
   assert_eq!(count_inotify_fds(), 0, "expected 0 inotify fds initially");

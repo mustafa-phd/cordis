@@ -220,6 +220,7 @@ async fn native_mode_emits_busy_without_starting_polling_on_enospc() {
 
 #[tokio::test]
 async fn poll_mode_enforces_filter_temp_files_confinement_policy_and_debounce() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("poll-security-filter");
   let outside = TestDir::new("poll-outside");
   outside.write("secret.rs", "outside");
@@ -228,7 +229,7 @@ async fn poll_mode_enforces_filter_temp_files_confinement_policy_and_debounce() 
   // Confined + policy-restricted Fs allowing WATCH only inside dir.
   let conf_fs = confined_local_fs(&root_url, FsPermissionSet::WATCH | FsPermissionSet::READ | FsPermissionSet::WRITE);
   let opts = WatchOptions { filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), debounce_ms: Some(30), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), ..Default::default() };
-  let mut wh = WatchHarness::start(&conf_fs, &root_url, opts).await;
+  let mut wh = WatchHarness::start_exclusive(&conf_fs, &root_url, opts).await;
 
   // Ignored by WatchFilter, temporary filename, and symlink escaping confinement.
   dir.write("ignored.txt", "skip");
@@ -1134,83 +1135,114 @@ async fn confined_poll_overlapping_confine_roots_refcount_and_rescan() {
   let poll_follow = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
 
   // 1. Wider confined watcher observes symlink target inside `wide/`.
-  let mut wide_w = WatchHarness::start_exclusive(&wide_fs, &dir.url("wide/narrow/"), poll_follow.clone()).await;
+  let mut wide_w1 = WatchHarness::start_exclusive(&wide_fs, &dir.url("wide/narrow/"), poll_follow.clone()).await;
   dir.write("wide/shared/step1.txt", "s1");
-  wide_w.expect(WatchEventKind::Create, "/wide/narrow/link_shared/step1.txt").await;
+  wide_w1.expect(WatchEventKind::Create, "/wide/narrow/link_shared/step1.txt").await;
 
-  // 2. Adding a narrower confined watcher updates the active boundary and rescans.
-  let mut narrow_w1 = WatchHarness::start_exclusive(&narrow_fs, &dir.url("wide/narrow/"), poll_follow.clone()).await;
-  dir.write("wide/shared/step2_blocked.txt", "s2");
+  // 2. Adding a narrower confined watcher must NOT starve the wider watcher, while per-subscriber
+  //    confinement still blocks external symlink events from reaching the narrower subscriber.
+  let mut narrow_w = WatchHarness::start_exclusive(&narrow_fs, &dir.url("wide/narrow/"), poll_follow.clone()).await;
+  dir.write("wide/shared/step2_wide_only.txt", "s2");
   dir.write("wide/narrow/fence2.txt", "f2");
 
-  let mut saw_step2 = false;
+  let mut narrow_saw_step2 = false;
   let got_f2_narrow = next_matching_event(
-    &mut narrow_w1.rx,
+    &mut narrow_w.rx,
     Duration::from_secs(5),
     |e| {
-      if e.url.as_str().contains("step2_blocked.txt") {
-        saw_step2 = true;
+      if e.url.as_str().contains("step2_wide_only.txt") {
+        narrow_saw_step2 = true;
       }
     },
     |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence2.txt"),
   )
   .await;
-  let got_f2_wide = next_matching_event(
-    &mut wide_w.rx,
+  let (mut wide_saw_step2, mut wide_saw_f2) = (false, false);
+  let got_wide2 = next_matching_event(
+    &mut wide_w1.rx,
     Duration::from_secs(5),
+    |_| {},
     |e| {
-      if e.url.as_str().contains("step2_blocked.txt") {
-        saw_step2 = true;
+      if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/link_shared/step2_wide_only.txt") {
+        wide_saw_step2 = true;
+      } else if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence2.txt") {
+        wide_saw_f2 = true;
       }
+      wide_saw_step2 && wide_saw_f2
     },
-    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence2.txt"),
   )
   .await;
-  assert!(got_f2_narrow.is_some() && got_f2_wide.is_some(), "expected fence2.txt on both watchers");
-  assert!(!saw_step2, "narrower confinement root must block symlink outside wide/narrow/");
+  assert!(got_f2_narrow.is_some(), "expected fence2.txt on narrow watcher");
+  assert!(got_wide2.is_some(), "expected both step2_wide_only.txt and fence2.txt on wide watcher");
+  assert!(!narrow_saw_step2, "narrower subscriber must never receive symlink events outside wide/narrow/");
 
-  // 3. A second subscriber sharing the narrower root keeps it active when the first leaves.
-  let mut narrow_w2 = WatchHarness::start_exclusive(&narrow_fs, &dir.url("wide/narrow/"), poll_follow).await;
-  narrow_w1.dispose();
+  // 3. A second subscriber sharing the wider root keeps it active when the first wide subscriber leaves.
+  let mut wide_w2 = WatchHarness::start_exclusive(&wide_fs, &dir.url("wide/narrow/"), poll_follow.clone()).await;
+  wide_w1.dispose();
   sync_hub().await;
 
-  dir.write("wide/shared/step3_still_blocked.txt", "s3");
+  dir.write("wide/shared/step3_still_wide.txt", "s3");
   dir.write("wide/narrow/fence3.txt", "f3");
 
-  let mut saw_step3 = false;
+  let mut narrow_saw_step3 = false;
   let got_f3_narrow = next_matching_event(
-    &mut narrow_w2.rx,
+    &mut narrow_w.rx,
     Duration::from_secs(5),
     |e| {
-      if e.url.as_str().contains("step3_still_blocked.txt") {
-        saw_step3 = true;
+      if e.url.as_str().contains("step3_still_wide.txt") {
+        narrow_saw_step3 = true;
       }
     },
     |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence3.txt"),
   )
   .await;
-  let got_f3_wide = next_matching_event(
-    &mut wide_w.rx,
+  let (mut wide2_saw_step3, mut wide2_saw_f3) = (false, false);
+  let got_wide3 = next_matching_event(
+    &mut wide_w2.rx,
     Duration::from_secs(5),
+    |_| {},
     |e| {
-      if e.url.as_str().contains("step3_still_blocked.txt") {
-        saw_step3 = true;
+      if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/link_shared/step3_still_wide.txt") {
+        wide2_saw_step3 = true;
+      } else if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence3.txt") {
+        wide2_saw_f3 = true;
       }
+      wide2_saw_step3 && wide2_saw_f3
     },
-    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence3.txt"),
   )
   .await;
-  assert!(got_f3_narrow.is_some() && got_f3_wide.is_some(), "expected fence3.txt on remaining watchers");
-  assert!(!saw_step3, "shared narrower root must remain active until final narrower subscriber leaves");
+  assert!(got_f3_narrow.is_some(), "expected fence3.txt on narrow watcher");
+  assert!(got_wide3.is_some(), "shared wider root must remain active until final wider subscriber leaves");
+  assert!(!narrow_saw_step3, "narrower subscriber must still be blocked from wide/shared/");
 
-  // 4. Removing the final narrower subscriber restores the wider symlink confinement root.
-  narrow_w2.dispose();
+  // 4. Removing the final wider subscriber narrows the active poll root back to wide/narrow/,
+  //    and re-adding a wider subscriber widens it again (narrow-then-wide order).
+  wide_w2.dispose();
   sync_hub().await;
 
-  dir.write("wide/shared/step4_restored.txt", "s4");
-  wide_w.expect(WatchEventKind::Create, "/wide/narrow/link_shared/step4_restored.txt").await;
+  dir.write("wide/shared/step4_narrow_only.txt", "s4");
+  dir.write("wide/narrow/fence4.txt", "f4");
+  let mut narrow_saw_step4 = false;
+  let got_f4_narrow = next_matching_event(
+    &mut narrow_w.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.url.as_str().contains("step4_narrow_only.txt") {
+        narrow_saw_step4 = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/wide/narrow/fence4.txt"),
+  )
+  .await;
+  assert!(got_f4_narrow.is_some(), "expected fence4.txt on narrow watcher");
+  assert!(!narrow_saw_step4, "narrower watcher must not observe wide/shared/ after wide subscribers leave");
 
-  wide_w.dispose();
+  let mut wide_w3 = WatchHarness::start_exclusive(&wide_fs, &dir.url("wide/narrow/"), poll_follow).await;
+  dir.write("wide/shared/step5_rewidened.txt", "s5");
+  wide_w3.expect(WatchEventKind::Create, "/wide/narrow/link_shared/step5_rewidened.txt").await;
+
+  wide_w3.dispose();
+  narrow_w.dispose();
   #[cfg(target_os = "linux")]
   wait_until("confined poll thread shutdown after overlap test", || async { count_poll_threads() == 0 }).await;
 }
@@ -1476,4 +1508,51 @@ async fn confined_poll_capability_anchored_scan_hashes_nested_and_symlinked_file
   wh.dispose();
   #[cfg(target_os = "linux")]
   wait_until("confined poll thread shutdown after cap scan test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_poll_wide_sibling_tree_bounds_open_fds_and_scans_all_dirs() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-wide-siblings");
+  // Create 96 sibling subdirectories (exceeding MAX_OPEN_SCAN_DIRS = 64).
+  for i in 0..96usize {
+    dir.write(&format!("confined/d_{i:03}/init.txt"), "init");
+  }
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+
+  // Mutate files in early, middle, and late sibling dirs (beyond MAX_OPEN_SCAN_DIRS).
+  dir.write("confined/d_000/added.txt", "first");
+  dir.write("confined/d_048/added.txt", "mid");
+  dir.write("confined/d_095/added.txt", "last");
+
+  let (mut saw_first, mut saw_mid, mut saw_last) = (false, false, false);
+  let got_all = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |_| {},
+    |e| {
+      if e.kind == WatchEventKind::Create {
+        let s = e.url.as_str();
+        if s.ends_with("/confined/d_000/added.txt") {
+          saw_first = true;
+        } else if s.ends_with("/confined/d_048/added.txt") {
+          saw_mid = true;
+        } else if s.ends_with("/confined/d_095/added.txt") {
+          saw_last = true;
+        }
+      }
+      saw_first && saw_mid && saw_last
+    },
+  )
+  .await;
+  assert!(got_all.is_some(), "expected all wide sibling dir events without skipping (saw_first={saw_first}, saw_mid={saw_mid}, saw_last={saw_last})");
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after wide sibling test", || async { count_poll_threads() == 0 }).await;
 }

@@ -208,6 +208,7 @@ async fn differential_local_vs_memory_state_machine() {
 
 #[tokio::test]
 async fn differential_local_vs_memory_error_kind_and_traversal_parity() {
+  let _hub_guard = crate::common::watch_hub_lock().read().await;
   let local_dir = TestDir::new("diff-errors");
   let local_root = local_dir.url("");
   let local = confined_local_fs(&local_root, FsPermissionSet::READ | FsPermissionSet::WRITE);
@@ -282,6 +283,7 @@ async fn differential_local_vs_memory_error_kind_and_traversal_parity() {
 
 #[tokio::test]
 async fn differential_read_link_not_a_link_parity() {
+  let _hub_guard = crate::common::watch_hub_lock().read().await;
   let td = TestDir::new("diff-readlink-not-a-link");
   let local_unconfined = local_fs();
   let root_url = td.url("");

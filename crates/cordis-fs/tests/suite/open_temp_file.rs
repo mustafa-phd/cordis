@@ -251,6 +251,7 @@ async fn local_open_temp_file_io_invisibility_and_temp_dir() {
 #[cfg(feature = "local")]
 #[tokio::test]
 async fn local_open_temp_file_errors_confinement_and_policy() {
+  let _hub_guard = crate::common::watch_hub_lock().read().await;
   let tmp = OsTempDir::new("cordis-open-temp-sec");
   let root_dir = tmp.path().join("root");
   let outside_dir = tmp.path().join("outside");

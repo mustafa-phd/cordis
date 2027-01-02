@@ -324,9 +324,17 @@ impl FsProvider for MemoryFs {
         EntryKind::File(node) => read(node).meta.mode,
         EntryKind::Dir | EntryKind::Symlink(_) => entry.meta.mode,
       };
-      match mode {
-        crate::AccessMode::Write => ensure((perms & 0o222) != 0, || fserr(FsErrorCode::PermissionDenied, u, "permission denied")),
+      let deny = || fserr(FsErrorCode::PermissionDenied, u, "permission denied");
+      if mode.wants_read() {
+        ensure((perms & 0o444) != 0, deny)?;
       }
+      if mode.wants_write() {
+        ensure((perms & 0o222) != 0, deny)?;
+      }
+      if mode.wants_execute() {
+        ensure((perms & 0o111) != 0, deny)?;
+      }
+      Ok(())
     }))
   }
   fn statfs(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::StatFs>> {

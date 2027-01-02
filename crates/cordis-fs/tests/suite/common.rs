@@ -215,7 +215,7 @@ impl TestDir {
 #[cfg(feature = "local")]
 pub(crate) fn local_fs() -> Fs {
   let fs = Fs::new();
-  std::mem::forget(fs.mount("file:", Arc::new(LocalFs::new())).expect("mount file:"));
+  fs.mount("file:", Arc::new(LocalFs::new())).expect("mount file:").detach();
   fs
 }
 
