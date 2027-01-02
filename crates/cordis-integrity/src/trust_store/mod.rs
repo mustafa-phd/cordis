@@ -8,7 +8,7 @@ use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::Blake3Hash;
 use crate::pqc::{C2spKeyType, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
-use delegation::{normalize_hash_prefix, normalize_path_pattern, normalize_target_path, target_path_hash_hex, validate_delegation_name};
+use delegation::{DelegationIndex, normalize_hash_prefix, normalize_path_pattern, normalize_target_path, validate_delegation_name};
 use serde_wire::{TrustStoreSeed, TrustStoreUpdateSeed};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,8 +16,9 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 pub use delegation::PathDelegation;
 pub use metadata::{
-  SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry,
-  TargetsMeta, TargetsSignature, TimestampMeta, TufMetadataState, TufTargetsVerifier, VerifiedSnapshot, VerifiedTargets,
+  DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_DELEGATIONS_VISITED, DelegatedRole, MAX_DELEGATION_DEPTH, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta,
+  TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsDelegations, TargetsMeta, TargetsSignature, TimestampMeta, TufMetadataState,
+  TufTargetsVerifier, VerifiedSnapshot, VerifiedTargets,
 };
 pub use update::{RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStoreUpdate};
 
@@ -167,6 +168,7 @@ pub struct TrustStore {
   root_threshold: usize,
   delegations: Vec<PathDelegation>,
   delegation_index: FxHashMap<String, usize>,
+  delegation_matcher: DelegationIndex,
   delegated_roles_mask: u8,
 }
 
@@ -182,6 +184,7 @@ impl Default for TrustStore {
       root_threshold: 1,
       delegations: Vec::new(),
       delegation_index: FxHashMap::default(),
+      delegation_matcher: DelegationIndex::default(),
       delegated_roles_mask: 0,
     }
   }
@@ -563,7 +566,12 @@ impl TrustStore {
     for (idx, d) in self.delegations.iter().enumerate() {
       self.delegation_index.insert(d.name.clone(), idx);
     }
+    self.delegation_matcher.rebuild(&self.delegations);
     self.recompute_delegated_roles_mask();
+  }
+  #[inline]
+  pub(super) fn match_delegations_for_role(&self, normalized_path: &str, role_mask: u8) -> [u64; 4] {
+    self.delegation_matcher.match_rules(&self.delegations, normalized_path, role_mask)
   }
   #[cfg(feature = "attestation")]
   #[inline]
@@ -596,29 +604,24 @@ impl TrustStore {
     };
     let normalized = normalize_target_path(path)?;
     let req = required.bits();
-    let mut has_delegation: u8 = 0;
+    let has_delegation = self.delegated_roles_mask & req;
     let mut authorized: u8 = 0;
-    let mut target_hash_hex: Option<[u8; 64]> = None;
-    for rule in &self.delegations {
-      let overlap = rule.roles.bits() & req;
-      if overlap == 0 {
-        continue;
-      }
-      has_delegation |= overlap;
-      let undecided = overlap & !authorized;
-      if undecided == 0 {
-        continue;
-      }
-      let matched = if rule.uses_hash_prefixes() {
-        let hex_buf = target_hash_hex.get_or_insert_with(|| target_path_hash_hex(&normalized));
-        let hex_str = core::str::from_utf8(hex_buf).unwrap_or("");
-        rule.matches_normalized_path_with_hash(&normalized, Some(hex_str))
-      } else {
-        rule.matches_normalized_path(&normalized)
-      };
-      if matched {
+    let matched = self.delegation_matcher.match_rules(&self.delegations, &normalized, req);
+    for (word_idx, &word) in matched.iter().enumerate() {
+      let mut w = word;
+      while w != 0 {
+        let tz = w.trailing_zeros() as usize;
+        w &= w - 1;
+        let rule = &self.delegations[(word_idx << 6) + tz];
+        let undecided = (rule.roles.bits() & req) & !authorized;
+        if undecided == 0 {
+          continue;
+        }
         if rule.authorizes_key(id) {
           authorized |= undecided;
+          if authorized == has_delegation {
+            return Ok(pk);
+          }
         } else if rule.terminating {
           return Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.into_owned() });
         }
@@ -648,6 +651,7 @@ impl TrustStore {
     }
     if let Some(&idx) = self.delegation_index.get(&delegation.name) {
       self.delegations[idx] = delegation;
+      self.delegation_matcher.rebuild(&self.delegations);
       self.recompute_delegated_roles_mask();
       return Ok(());
     }
@@ -656,6 +660,7 @@ impl TrustStore {
     self.delegated_roles_mask |= delegation.roles.bits();
     self.delegation_index.insert(delegation.name.clone(), idx);
     self.delegations.push(delegation);
+    self.delegation_matcher.rebuild(&self.delegations);
     Ok(())
   }
   pub fn remove_delegation(&mut self, name: &str) -> Option<PathDelegation> {
@@ -667,6 +672,7 @@ impl TrustStore {
   pub fn clear_delegations(&mut self) {
     self.delegations.clear();
     self.delegation_index.clear();
+    self.delegation_matcher = DelegationIndex::default();
     self.delegated_roles_mask = 0;
   }
   #[inline]
@@ -925,23 +931,9 @@ impl TrustStore {
       return Ok(Self::new().with_key(pk));
     }
     let err = ErrorSlot::default();
-    match decode_postcard_canonical_seed_with_limits(TrustStoreSeed(Some(&err), false), bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, "trust store bytes", "trust store", &err) {
+    match decode_postcard_canonical_seed_with_limits(TrustStoreSeed(Some(&err)), bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, "trust store bytes", "trust store", &err) {
       Ok(store) => Ok(store),
       Err(primary_err) => {
-        if !err.has_err() && matches!(&primary_err, IntegrityError::Serialization(m) if m.contains("trailing byte")) {
-          let ext_err = ErrorSlot::default();
-          if let Ok(store) = decode_postcard_canonical_seed_with_limits(
-            TrustStoreSeed(Some(&ext_err), true),
-            bytes,
-            DEFAULT_MAX_POSTCARD_BYTES,
-            DEFAULT_MAX_POSTCARD_DEPTH,
-            "trust store bytes",
-            "trust store",
-            &ext_err,
-          ) {
-            return Ok(store);
-          }
-        }
         let pk_err = ErrorSlot::default();
         decode_postcard_canonical_seed_with_limits(
           MlDsa65PublicKey::de_seed(Some(&pk_err)),

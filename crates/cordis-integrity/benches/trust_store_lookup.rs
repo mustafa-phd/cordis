@@ -5,7 +5,72 @@ mod common;
 use std::hint::black_box;
 use std::time::Instant;
 
-use cordis_integrity::{Blake3Hash, KeyRoles, MlDsa65Keypair, TrustStore, TrustStoreUpdate, blake3_hash};
+use cordis_integrity::{Blake3Hash, KeyRoles, MlDsa65Keypair, PathDelegation, TrustStore, TrustStoreUpdate, blake3_hash};
+
+fn run_delegation_lookup_bench(samples: usize) {
+  const DELEGATIONS: usize = 256;
+  let mut store = TrustStore::new();
+  let mut seed = [0u8; 32];
+  seed[0] = 0xD1;
+  let kp = MlDsa65Keypair::from_seed(&seed);
+  let key_id = store.insert_with_window_and_roles(kp.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::WASM_PLUGIN).unwrap();
+
+  // 1. 256 prefix/wildcard delegations: hit near the end (rule 250) and miss.
+  for i in 0..DELEGATIONS {
+    let pat = if i % 3 == 0 {
+      format!("org-{i:03}/exact/plugin.wasm")
+    } else if i % 3 == 1 {
+      format!("org-{i:03}/dir/")
+    } else {
+      format!("org-{i:03}/pkgs/*.wasm")
+    };
+    store.add_delegation(PathDelegation::new(format!("del-{i:03}"), KeyRoles::WASM_PLUGIN, vec![key_id], vec![pat], false).unwrap()).unwrap();
+  }
+  assert!(store.resolve_key_for_role_and_path_at(&key_id, KeyRoles::WASM_PLUGIN, "org-249/exact/plugin.wasm", 1_500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&key_id, KeyRoles::WASM_PLUGIN, "org-250/dir/app.wasm", 1_500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&key_id, KeyRoles::WASM_PLUGIN, "org-251/pkgs/app.wasm", 1_500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&key_id, KeyRoles::WASM_PLUGIN, "org-999/pkgs/app.wasm", 1_500).is_err());
+
+  bench_samples("delegations(256) exact_hit_tail", samples, 10_000, || {
+    let r = store.resolve_key_for_role_and_path_at(black_box(&key_id), KeyRoles::WASM_PLUGIN, black_box("org-249/exact/plugin.wasm"), 1_500);
+    let _ = black_box(r);
+  });
+  bench_samples("delegations(256) dir_prefix_hit_tail", samples, 10_000, || {
+    let r = store.resolve_key_for_role_and_path_at(black_box(&key_id), KeyRoles::WASM_PLUGIN, black_box("org-250/dir/app.wasm"), 1_500);
+    let _ = black_box(r);
+  });
+  bench_samples("delegations(256) wildcard_hit_tail", samples, 10_000, || {
+    let r = store.resolve_key_for_role_and_path_at(black_box(&key_id), KeyRoles::WASM_PLUGIN, black_box("org-251/pkgs/app.wasm"), 1_500);
+    let _ = black_box(r);
+  });
+  bench_samples("delegations(256) miss", samples, 10_000, || {
+    let r = store.resolve_key_for_role_and_path_at(black_box(&key_id), KeyRoles::WASM_PLUGIN, black_box("org-999/pkgs/app.wasm"), 1_500);
+    let _ = black_box(r);
+  });
+
+  // 2. 256 hash-bin delegations (00..=ff).
+  let mut hash_store = TrustStore::new();
+  hash_store.insert_with_window_and_roles(kp.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::WASM_PLUGIN).unwrap();
+  for i in 0..DELEGATIONS {
+    hash_store.add_delegation(PathDelegation::new_hash_prefixes(format!("bin-{i:02x}"), KeyRoles::WASM_PLUGIN, vec![key_id], vec![format!("{i:02x}")], false).unwrap()).unwrap();
+  }
+  bench_samples("delegations(256) hash_bin_hit", samples, 10_000, || {
+    let r = hash_store.resolve_key_for_role_and_path_at(black_box(&key_id), KeyRoles::WASM_PLUGIN, black_box("packages/acme/plugin.wasm"), 1_500);
+    let _ = black_box(r);
+  });
+
+  // 3. Globstar `**` pattern matching.
+  let mut glob_store = TrustStore::new();
+  glob_store.insert_with_window_and_roles(kp.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::WASM_PLUGIN).unwrap();
+  for i in 0..64 {
+    glob_store.add_delegation(PathDelegation::new(format!("glob-{i:02}"), KeyRoles::WASM_PLUGIN, vec![key_id], vec![format!("org-{i:02}/**/v1/*.wasm")], false).unwrap()).unwrap();
+  }
+  assert!(glob_store.resolve_key_for_role_and_path_at(&key_id, KeyRoles::WASM_PLUGIN, "org-63/a/b/c/v1/plugin.wasm", 1_500).is_ok());
+  bench_samples("delegations(64) globstar_hit_tail", samples, 5_000, || {
+    let r = glob_store.resolve_key_for_role_and_path_at(black_box(&key_id), KeyRoles::WASM_PLUGIN, black_box("org-63/a/b/c/v1/plugin.wasm"), 1_500);
+    let _ = black_box(r);
+  });
+}
 
 fn bench_samples<F: FnMut()>(label: &str, samples: usize, iters_per_sample: usize, f: F) {
   common::bench_samples(label, samples, iters_per_sample, 8, "ns", f);
@@ -157,4 +222,5 @@ fn main() {
   run_case("128K", 128, 128, 4_000_000);
   run_case("1024K", 1024, 256, 4_000_000);
   run_max_capacity_ops(11);
+  run_delegation_lookup_bench(11);
 }

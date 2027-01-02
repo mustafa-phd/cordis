@@ -318,10 +318,6 @@ impl ErrorSlot {
   fn take(&self) -> Option<IntegrityError> {
     self.err.borrow_mut().take()
   }
-  #[cfg(feature = "pqc")]
-  pub(crate) fn has_err(&self) -> bool {
-    self.err.borrow().is_some()
-  }
   pub(crate) fn resolve<T>(&self, res: Result<T, crate::codec::PostcardDecodeError>, bytes_kind: &'static str, label: &str) -> Result<T, IntegrityError> {
     res.map_err(|err| self.take().unwrap_or_else(|| map_decode_err(err, bytes_kind, label)))
   }

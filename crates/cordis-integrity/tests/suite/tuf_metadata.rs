@@ -1,9 +1,9 @@
 use crate::common::kp;
 use cordis_integrity::codec::encode_postcard;
 use cordis_integrity::{
-  Blake3Hash, IntegrityError, KeyRoles, MlDsa65Keypair, PathDelegation, RootCounterSignature, SignedEnvelope, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta,
-  TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsMeta, TargetsSignature, TimestampMeta, TrustStore, TrustStoreUpdate, TufMetadataState,
-  TufTargetsVerifier, blake3_hash, sha256_bytes,
+  Blake3Hash, DelegatedRole, IntegrityError, KeyRoles, MlDsa65Keypair, PathDelegation, RootCounterSignature, SignedEnvelope, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta,
+  SignedTrustStoreUpdate, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsDelegations, TargetsMeta,
+  TargetsSignature, TimestampMeta, TrustStore, TrustStoreUpdate, TufMetadataState, TufTargetsVerifier, blake3_hash, sha256_bytes,
 };
 
 fn build_tuf_store(ts_kp: &MlDsa65Keypair, snap_kp: &MlDsa65Keypair) -> TrustStore {
@@ -55,6 +55,7 @@ fn path_delegation_rejects_timestamp_and_snapshot_roles_via_api_and_wire() {
       &roles,
       &empty_names,
       vec![("forbid-wire".to_owned(), forbidden_roles.bits(), vec![op_id], vec!["acme/*".to_owned()], empty_prefixes.clone(), false)],
+      1u32,
     ))
     .unwrap();
     assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::PolicyViolation(_))));
@@ -698,7 +699,7 @@ fn tuf_targets_canonical_bounded_postcard_decoding_rejects_malformed_inputs() {
   // Raw wire with out-of-order targets or non-canonical target path rejected.
   let unsorted_targets = SignedTargetsMeta {
     version: TUF_TARGETS_VERSION,
-    body: TargetsMeta { role: TUF_TARGETS_ROLE.to_owned(), version: 1, expires_at: 5_000, targets: vec![e_b, e_a] },
+    body: TargetsMeta { role: TUF_TARGETS_ROLE.to_owned(), version: 1, expires_at: 5_000, targets: vec![e_b, e_a], delegations: None },
     signatures: vec![TargetsSignature { key_id: valid.signatures[0].key_id, signature: valid.signatures[0].signature.clone() }],
   };
   assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&unsorted_targets).unwrap()), Err(IntegrityError::Serialization(m)) if m.contains("out-of-order")));
@@ -710,6 +711,7 @@ fn tuf_targets_canonical_bounded_postcard_decoding_rejects_malformed_inputs() {
       version: 1,
       expires_at: 5_000,
       targets: vec![TargetEntry { path: "./alpha.bin".to_owned(), length: 1, blake3: blake3_hash(b"a"), sha256: None }],
+      delegations: None,
     },
     signatures: vec![valid.signatures[0].clone()],
   };
@@ -754,10 +756,10 @@ fn root_threshold_m_of_n_verification_duplicate_rejection_and_wire_binding() {
   let mut dup_attempt = single.clone();
   assert!(matches!(TrustStoreUpdate::add_signature_deterministic(&mut dup_attempt, r1.secret_key()), Err(IntegrityError::PolicyViolation(_))));
 
-  // Crafted in-memory duplicate key_id in additional_signatures cannot count twice toward threshold.
+  // Crafted in-memory duplicate key_id in additional_signatures is explicitly rejected with PolicyViolation.
   let mut crafted_dup = single.clone();
   crafted_dup.body.additional_signatures.push(RootCounterSignature { key_id: single.key_id, signature: single.signature.clone() });
-  assert_eq!(store.verify_signed_update_at(&crafted_dup, 1_000), Err(IntegrityError::TrustStoreRootThresholdNotMet { version: 1, threshold: 2, valid_signatures: 1 }));
+  assert!(matches!(store.verify_signed_update_at(&crafted_dup, 1_000), Err(IntegrityError::PolicyViolation(_))));
   // Wire decoding also rejects duplicate primary key_id in additional_signatures.
   let crafted_wire = crafted_dup.to_postcard().unwrap();
   assert!(matches!(TrustStoreUpdate::from_postcard(&crafted_wire), Err(IntegrityError::Serialization(m)) if m.contains("duplicate")));
@@ -960,4 +962,349 @@ fn tuf_targets_verifier_caching_and_high_cardinality_delegation_correctness() {
   let mut tampered = signed_bytes.clone();
   tampered[0] ^= 0xFF;
   assert!(matches!(verifier.verify_role("releases-all", &tampered, 1), Err(IntegrityError::TargetsDigestMismatch { .. })));
+}
+
+#[test]
+fn trust_store_update_strict_primary_signer_bounds_version_and_symmetric_wire() {
+  let (r1, r2, r3, op_kp, rogue_kp) = (kp(220), kp(221), kp(222), kp(223), kp(224));
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(r1.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(r2.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(r3.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(op_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::OPERATIONAL).unwrap();
+  store.set_root_threshold(2).unwrap();
+
+  // sign_multi aligns store.version with update.body.version, and symmetric postcard+JSON roundtrip works.
+  let next_store = store.clone();
+  let multi = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key()], 1, 5_000, next_store).unwrap();
+  assert_eq!(multi.body.store.version(), 1);
+  assert_eq!(TrustStoreUpdate::from_postcard(&multi.to_postcard().unwrap()).unwrap(), multi);
+  let json_rt: SignedTrustStoreUpdate = serde_json::from_str(&serde_json::to_string(&multi).unwrap()).unwrap();
+  assert_eq!(json_rt, multi);
+
+  // sign_rotation also aligns store.version with update.body.version.
+  let rot_store = store.clone();
+  let rot = TrustStoreUpdate::sign_rotation_deterministic(r1.secret_key(), r3.secret_key(), 1, 5_000, rot_store).unwrap();
+  assert_eq!(rot.body.store.version(), 1);
+
+  // Mismatched update.body.store.version != update.body.version is rejected with PolicyViolation.
+  let mut mismatched = multi.clone();
+  let mut bad_store = store.clone();
+  bad_store.set_root_threshold(1).unwrap();
+  let u_v1 = TrustStoreUpdate::sign_deterministic(r1.secret_key(), 1, 5_000, bad_store.clone()).unwrap();
+  bad_store.apply_signed_update_at(&u_v1, 500).unwrap();
+  let u_v2 = TrustStoreUpdate::sign_deterministic(r1.secret_key(), 2, 5_000, bad_store.clone()).unwrap();
+  bad_store.apply_signed_update_at(&u_v2, 500).unwrap();
+  mismatched.body.store = bad_store; // version 2 != body.version 1
+  assert!(matches!(store.verify_signed_update_at(&mismatched, 500), Err(IntegrityError::PolicyViolation(_))));
+
+  // Forged/untrusted primary signer is ALWAYS rejected even if additional_signatures alone satisfies threshold=2.
+  let mut forged_primary = TrustStoreUpdate::sign_multi_deterministic(&[rogue_kp.secret_key(), r1.secret_key(), r2.secret_key()], 1, 5_000, store.clone()).unwrap();
+  assert!(matches!(store.verify_signed_update_at(&forged_primary, 500), Err(IntegrityError::UntrustedKey(_))));
+
+  // Wrong-role primary signer (OPERATIONAL) is rejected even with 2 valid ROOT additional signatures.
+  let wrong_role_primary = TrustStoreUpdate::sign_multi_deterministic(&[op_kp.secret_key(), r1.secret_key(), r2.secret_key()], 1, 5_000, store.clone()).unwrap();
+  assert!(matches!(store.verify_signed_update_at(&wrong_role_primary, 500), Err(IntegrityError::UnauthorizedRole { .. })));
+
+  // Tampered primary signature is rejected even with 2 valid ROOT additional signatures.
+  let mut bad_primary_sig = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key(), r3.secret_key()], 1, 5_000, store.clone()).unwrap();
+  let mut sig_bytes = bad_primary_sig.signature.as_bytes().to_vec();
+  sig_bytes[0] ^= 0xFF;
+  bad_primary_sig.signature = cordis_integrity::MlDsa65Signature::try_from_slice(&sig_bytes).unwrap();
+  assert!(matches!(store.verify_signed_update_at(&bad_primary_sig, 500), Err(IntegrityError::VerificationFailed)));
+
+  // Duplicate additional key_id is rejected with PolicyViolation.
+  let mut dup_add = multi.clone();
+  let dup_entry = dup_add.body.additional_signatures[0].clone();
+  dup_add.body.additional_signatures.push(dup_entry);
+  assert!(matches!(store.verify_signed_update_at(&dup_add, 500), Err(IntegrityError::PolicyViolation(_))));
+
+  // Exceeding DEFAULT_MAX_ROOT_SIGNATURES is rejected both in verify_signed_update_at and JSON Deserialize.
+  let mut over_sigs = multi.clone();
+  let template = over_sigs.body.additional_signatures[0].clone();
+  over_sigs.body.additional_signatures = vec![template; TrustStore::DEFAULT_MAX_ROOT_SIGNATURES];
+  assert!(matches!(store.verify_signed_update_at(&over_sigs, 500), Err(IntegrityError::LimitExceeded { kind: "trust store root signatures", limit: TrustStore::DEFAULT_MAX_ROOT_SIGNATURES, .. })));
+  let over_json = serde_json::to_string(&over_sigs).unwrap();
+  assert!(serde_json::from_str::<SignedTrustStoreUpdate>(&over_json).is_err());
+
+  // Revoked primary signer is rejected even with 2 valid ROOT additional signatures.
+  let mut rev_store = store.clone();
+  rev_store.revoke(r1.public_key().key_id());
+  forged_primary = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key(), r3.secret_key()], 1, 5_000, store.clone()).unwrap();
+  assert!(matches!(rev_store.verify_signed_update_at(&forged_primary, 500), Err(IntegrityError::RevokedKey(_))));
+
+  // Symmetric 8-tuple TrustStore rejects legacy 7-tuple postcard encoding.
+  let legacy_7 = encode_postcard(&(
+    vec![r1.public_key().clone()],
+    Vec::<Blake3Hash>::new(),
+    vec![(Some(100u64), Some(10_000u64))],
+    0u64,
+    vec![KeyRoles::ROOT.bits()],
+    Vec::<(Blake3Hash, String)>::new(),
+    Vec::<()>::new(),
+  ))
+  .unwrap();
+  assert!(matches!(TrustStore::from_postcard(&legacy_7), Err(IntegrityError::Serialization(_))));
+}
+
+#[test]
+fn delegation_index_parity_across_patterns_hash_bins_terminating_and_mutations() {
+  let (k_exact, k_dir, k_wild, k_glob, k_hash1, k_hash2, k_hash3, k_fallback) = (kp(230), kp(231), kp(232), kp(233), kp(234), kp(235), kp(236), kp(237));
+  let mut store = TrustStore::new();
+  let ids: Vec<_> =
+    [&k_exact, &k_dir, &k_wild, &k_glob, &k_hash1, &k_hash2, &k_hash3, &k_fallback].into_iter().map(|k| store.insert_with_roles(k.public_key().clone(), KeyRoles::TARGETS).unwrap()).collect();
+
+  // Order matters when terminating=true across mixed buckets!
+  // 0: exact terminating on "pkgs/special/app.wasm"
+  store.add_delegation(PathDelegation::new("d-exact-term", KeyRoles::TARGETS, vec![ids[0]], vec!["pkgs/special/app.wasm".into()], true).unwrap()).unwrap();
+  // 1: dir prefix on "pkgs/special/*" (should NOT be reached for "pkgs/special/app.wasm" due to d-exact-term)
+  store.add_delegation(PathDelegation::new("d-dir", KeyRoles::TARGETS, vec![ids[1]], vec!["pkgs/special/*".into()], false).unwrap()).unwrap();
+  // 2: single-segment wildcard with prefix+suffix
+  store.add_delegation(PathDelegation::new("d-wild", KeyRoles::TARGETS, vec![ids[2]], vec!["plugins/pre*suf/mod.wasm".into()], false).unwrap()).unwrap();
+  // 3: globstar terminating on "intl/**" (including UTF-8 paths)
+  store.add_delegation(PathDelegation::new("d-glob-term", KeyRoles::TARGETS, vec![ids[3]], vec!["intl/**".into()], true).unwrap()).unwrap();
+  // 4: exact path under "intl/**" that MUST be blocked by earlier terminating globstar
+  store.add_delegation(PathDelegation::new("d-blocked-exact", KeyRoles::TARGETS, vec![ids[7]], vec!["intl/日本語/v1/pkg.wasm".into()], false).unwrap()).unwrap();
+
+  let hash_target = "hashed/bin/artifact.tar.zst";
+  let target_hex = blake3_hash(hash_target.as_bytes()).to_hex();
+  store.add_delegation(PathDelegation::new_hash_prefixes("d-hash1", KeyRoles::TARGETS, vec![ids[4]], vec![target_hex[..1].to_owned()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new_hash_prefixes("d-hash2", KeyRoles::TARGETS, vec![ids[5]], vec![target_hex[..2].to_owned()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new_hash_prefixes("d-hash3", KeyRoles::TARGETS, vec![ids[6]], vec![target_hex[..3].to_owned()], false).unwrap()).unwrap();
+
+  let is_auth = |s: &TrustStore, id: &Blake3Hash, p: &str| s.resolve_key_for_role_and_path_at(id, KeyRoles::TARGETS, p, 1_000).is_ok();
+
+  // Exact terminating blocks later dir prefix.
+  assert!(is_auth(&store, &ids[0], "pkgs/special/app.wasm"));
+  assert!(!is_auth(&store, &ids[1], "pkgs/special/app.wasm"));
+  // Non-exact sibling hits dir prefix.
+  assert!(is_auth(&store, &ids[1], "pkgs/special/other.wasm"));
+  // Single-segment wildcard matches.
+  assert!(is_auth(&store, &ids[2], "plugins/pre-mid-suf/mod.wasm"));
+  assert!(!is_auth(&store, &ids[2], "plugins/pre/nested/suf/mod.wasm"));
+  // Globstar matches UTF-8 multi-segment path and blocks later exact delegation.
+  assert!(is_auth(&store, &ids[3], "intl/日本語/v1/pkg.wasm"));
+  assert!(!is_auth(&store, &ids[7], "intl/日本語/v1/pkg.wasm"));
+  // 1-char, 2-char, and 3-char hash prefixes all match.
+  assert!(is_auth(&store, &ids[4], hash_target));
+  assert!(is_auth(&store, &ids[5], hash_target));
+  assert!(is_auth(&store, &ids[6], hash_target));
+
+  // Index updates cleanly on remove_delegation and clear_delegations.
+  assert!(store.remove_delegation("d-glob-term").is_some());
+  assert!(!is_auth(&store, &ids[3], "intl/日本語/v1/pkg.wasm"));
+  assert!(is_auth(&store, &ids[7], "intl/日本語/v1/pkg.wasm"));
+  // Clearing all delegations restores unrestricted role-wide authorization.
+  store.clear_delegations();
+  assert!(is_auth(&store, &ids[0], "pkgs/special/app.wasm"));
+}
+
+#[test]
+fn tuf_targets_to_targets_multi_level_delegations_attenuation_terminating_and_thresholds() {
+  let (ts_kp, snap_kp, root_targets_kp) = (kp(240), kp(241), kp(242));
+  // Delegated keys are NOT inserted into TrustStore (no Root rotation required).
+  let (team_a_kp1, team_a_kp2, sub_kp, fallback_kp, hash_kp) = (kp(243), kp(244), kp(245), kp(246), kp(247));
+
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let sub_payload = b"sub-team-wasm-module-v1";
+  let escape_payload = b"escape-attempt";
+  let fallback_payload = b"fallback-module-v1";
+  let hashed_path = "bins/hashed-artifact.bin";
+  let hashed_payload = b"hashed-bin-payload";
+  let hashed_prefix = blake3_hash(hashed_path.as_bytes()).to_hex()[..2].to_owned();
+
+  // Level 2: `pkg-sub` has both an in-scope target and an out-of-scope target (tests path attenuation).
+  let sub_meta = TargetsMeta::new_for_role(
+    "pkg-sub",
+    1,
+    5_000,
+    vec![TargetEntry::for_bytes("packages/team-a/sub/app.wasm", sub_payload).unwrap(), TargetEntry::for_bytes("packages/other/escape.wasm", escape_payload).unwrap()],
+  )
+  .unwrap();
+  let sub_bytes = TargetsMeta::sign_deterministic(sub_kp.secret_key(), sub_meta).unwrap().to_postcard().unwrap();
+
+  // Level 1: `team-a` (threshold 2!) delegates `packages/team-a/sub/*` and `packages/other/*` to `pkg-sub`.
+  // Because `targets` only granted `packages/team-a/**` to `team-a`, `packages/other/*` MUST be attenuated.
+  let team_a_del = TargetsDelegations::new(
+    vec![sub_kp.public_key().clone()],
+    vec![DelegatedRole::new("pkg-sub", vec![sub_kp.public_key().key_id()], 1, vec!["packages/team-a/sub/*".into(), "packages/other/*".into()], true).unwrap()],
+  )
+  .unwrap();
+  let team_a_meta = TargetsMeta::new_for_role("team-a", 1, 5_000, Vec::new()).unwrap().with_delegations(team_a_del).unwrap();
+  let team_a_bytes = TargetsMeta::sign_multi_deterministic(&[team_a_kp1.secret_key(), team_a_kp2.secret_key()], team_a_meta).unwrap().to_postcard().unwrap();
+
+  // Sibling fallback role `team-fallback` defines `packages/team-a/missing.wasm` and `packages/open/ok.wasm`.
+  let fallback_meta = TargetsMeta::new_for_role(
+    "team-fallback",
+    1,
+    5_000,
+    vec![TargetEntry::for_bytes("packages/team-a/missing.wasm", b"should-be-blocked").unwrap(), TargetEntry::for_bytes("packages/open/ok.wasm", fallback_payload).unwrap()],
+  )
+  .unwrap();
+  let fallback_bytes = TargetsMeta::sign_deterministic(fallback_kp.secret_key(), fallback_meta).unwrap().to_postcard().unwrap();
+
+  // Non-terminating `team-open` has no entry for `packages/open/ok.wasm`, so resolution falls through to `team-fallback`.
+  let open_meta = TargetsMeta::new_for_role("team-open", 1, 5_000, Vec::new()).unwrap();
+  let open_bytes = TargetsMeta::sign_deterministic(team_a_kp1.secret_key(), open_meta).unwrap().to_postcard().unwrap();
+
+  // Hash-prefix delegated role `hash-bin`.
+  let hash_meta = TargetsMeta::new_for_role("hash-bin", 1, 5_000, vec![TargetEntry::for_bytes(hashed_path, hashed_payload).unwrap()]).unwrap();
+  let hash_bytes = TargetsMeta::sign_deterministic(hash_kp.secret_key(), hash_meta).unwrap().to_postcard().unwrap();
+
+  // Level 0: top-level `targets` delegates to `team-a` (terminating, threshold 2), `team-open` (non-terminating),
+  // `team-fallback`, and `hash-bin`.
+  let top_del = TargetsDelegations::new(
+    vec![team_a_kp1.public_key().clone(), team_a_kp2.public_key().clone(), fallback_kp.public_key().clone(), hash_kp.public_key().clone()],
+    vec![
+      DelegatedRole::new("team-a", vec![team_a_kp1.public_key().key_id(), team_a_kp2.public_key().key_id()], 2, vec!["packages/team-a/**".into()], true).unwrap(),
+      DelegatedRole::new("team-open", vec![team_a_kp1.public_key().key_id()], 1, vec!["packages/open/*".into()], false).unwrap(),
+      DelegatedRole::new("team-fallback", vec![fallback_kp.public_key().key_id()], 1, vec!["packages/**".into()], false).unwrap(),
+      DelegatedRole::new_hash_prefixes("hash-bin", vec![hash_kp.public_key().key_id()], 1, vec![hashed_prefix], true).unwrap(),
+    ],
+  )
+  .unwrap();
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new()).unwrap().with_delegations(top_del).unwrap();
+  let top_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_meta).unwrap().to_postcard().unwrap();
+
+  let snap_entries = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("team-a", 1, Some(team_a_bytes.len() as u64), Some(blake3_hash(&team_a_bytes))).unwrap(),
+    SnapshotEntry::new("pkg-sub", 1, Some(sub_bytes.len() as u64), Some(blake3_hash(&sub_bytes))).unwrap(),
+    SnapshotEntry::new("team-open", 1, Some(open_bytes.len() as u64), Some(blake3_hash(&open_bytes))).unwrap(),
+    SnapshotEntry::new("team-fallback", 1, Some(fallback_bytes.len() as u64), Some(blake3_hash(&fallback_bytes))).unwrap(),
+    SnapshotEntry::new("hash-bin", 1, Some(hash_bytes.len() as u64), Some(blake3_hash(&hash_bytes))).unwrap(),
+  ];
+  let (ts_bytes, snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_entries);
+  let state = TufMetadataState::new();
+  let verified_snap = state.verify_at(&store, &ts_bytes, &snap_bytes, 1_000).unwrap();
+
+  let mut verifier = TufTargetsVerifier::new(&store, &verified_snap, 1_000);
+  verifier.verify_targets(&top_bytes, 1).unwrap();
+  let fetch = |role: &str| -> Result<Option<Vec<u8>>, IntegrityError> {
+    Ok(match role {
+      "team-a" => Some(team_a_bytes.clone()),
+      "pkg-sub" => Some(sub_bytes.clone()),
+      "team-open" => Some(open_bytes.clone()),
+      "team-fallback" => Some(fallback_bytes.clone()),
+      "hash-bin" => Some(hash_bytes.clone()),
+      _ => None,
+    })
+  };
+
+  // Multi-level resolution succeeds without any Root rotation.
+  let entry = verifier.resolve_target("packages/team-a/sub/app.wasm", fetch).unwrap().unwrap();
+  assert_eq!(entry.length, sub_payload.len() as u64);
+  verifier.verify_delegated_target_bytes("packages/team-a/sub/app.wasm", sub_payload, fetch).unwrap();
+  assert!(matches!(verifier.verify_delegated_target_bytes("packages/team-a/sub/app.wasm", b"wrong", fetch), Err(IntegrityError::InvalidLength { .. })));
+
+  // Path attenuation blocks child from authorizing paths outside parent's scope.
+  assert_eq!(verifier.resolve_target("packages/other/escape.wasm", fetch).unwrap(), None);
+
+  // Terminating `team-a` blocks backtracking to `team-fallback` for `packages/team-a/missing.wasm`.
+  assert_eq!(verifier.resolve_target("packages/team-a/missing.wasm", fetch).unwrap(), None);
+
+  // Non-terminating `team-open` falls through to `team-fallback` for `packages/open/ok.wasm`.
+  verifier.verify_delegated_target_bytes("packages/open/ok.wasm", fallback_payload, fetch).unwrap();
+
+  // Hash-prefix delegated role resolves and verifies payload bytes.
+  verifier.verify_delegated_target_bytes(hashed_path, hashed_payload, fetch).unwrap();
+
+  // Delegated threshold failure: if `team-a` has only 1 signature while threshold is 2, fail closed.
+  let single_sig_team_a = TargetsMeta::sign_deterministic(
+    team_a_kp1.secret_key(),
+    TargetsMeta::new_for_role("team-a", 1, 5_000, Vec::new())
+      .unwrap()
+      .with_delegations(
+        TargetsDelegations::new(vec![sub_kp.public_key().clone()], vec![DelegatedRole::new("pkg-sub", vec![sub_kp.public_key().key_id()], 1, vec!["packages/team-a/sub/*".into()], true).unwrap()])
+          .unwrap(),
+      )
+      .unwrap(),
+  )
+  .unwrap()
+  .to_postcard()
+  .unwrap();
+  let snap_bad_thresh = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("team-a", 1, Some(single_sig_team_a.len() as u64), Some(blake3_hash(&single_sig_team_a))).unwrap(),
+  ];
+  let (ts2, snap2) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_bad_thresh);
+  let vs2 = TufMetadataState::new().verify_at(&store, &ts2, &snap2, 1_000).unwrap();
+  let mut v2 = TufTargetsVerifier::new(&store, &vs2, 1_000);
+  v2.verify_targets(&top_bytes, 1).unwrap();
+  let err = v2
+    .resolve_target("packages/team-a/sub/app.wasm", |r| match r {
+      "team-a" => Ok(Some(single_sig_team_a.clone())),
+      _ => Ok(None),
+    })
+    .unwrap_err();
+  assert!(matches!(err, IntegrityError::TargetsThresholdNotMet { ref target_role, threshold: 2, valid_signatures: 0 } if target_role == "team-a"));
+}
+
+#[test]
+fn tuf_targets_to_targets_cycle_protection_limits_and_wire_validation() {
+  let (ts_kp, snap_kp, root_targets_kp, a_kp, b_kp) = (kp(250), kp(251), kp(252), kp(253), kp(254));
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  // Build cycle: targets -> role-a -> role-b -> role-a
+  let role_a_meta = TargetsMeta::new_for_role("role-a", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(TargetsDelegations::new(vec![b_kp.public_key().clone()], vec![DelegatedRole::new("role-b", vec![b_kp.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap()]).unwrap())
+    .unwrap();
+  let role_b_meta = TargetsMeta::new_for_role("role-b", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(TargetsDelegations::new(vec![a_kp.public_key().clone()], vec![DelegatedRole::new("role-a", vec![a_kp.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap()]).unwrap())
+    .unwrap();
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(TargetsDelegations::new(vec![a_kp.public_key().clone()], vec![DelegatedRole::new("role-a", vec![a_kp.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap()]).unwrap())
+    .unwrap();
+
+  let top_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_meta.clone()).unwrap().to_postcard().unwrap();
+  let a_bytes = TargetsMeta::sign_deterministic(a_kp.secret_key(), role_a_meta).unwrap().to_postcard().unwrap();
+  let b_bytes = TargetsMeta::sign_deterministic(b_kp.secret_key(), role_b_meta).unwrap().to_postcard().unwrap();
+
+  // Round-trip TargetsMeta with delegations through postcard cleanly.
+  let decoded = TargetsMeta::from_postcard(&top_bytes).unwrap();
+  assert_eq!(decoded.body, top_meta);
+
+  let snap_entries = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("role-a", 1, Some(a_bytes.len() as u64), Some(blake3_hash(&a_bytes))).unwrap(),
+    SnapshotEntry::new("role-b", 1, Some(b_bytes.len() as u64), Some(blake3_hash(&b_bytes))).unwrap(),
+  ];
+  let (ts_bytes, snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_entries);
+  let verified_snap = TufMetadataState::new().verify_at(&store, &ts_bytes, &snap_bytes, 1_000).unwrap();
+  let fetch = |role: &str| -> Result<Option<Vec<u8>>, IntegrityError> {
+    Ok(match role {
+      "role-a" => Some(a_bytes.clone()),
+      "role-b" => Some(b_bytes.clone()),
+      _ => None,
+    })
+  };
+
+  // Cycle terminates cleanly with Ok(None).
+  let mut verifier = TufTargetsVerifier::new(&store, &verified_snap, 1_000);
+  verifier.verify_targets(&top_bytes, 1).unwrap();
+  assert_eq!(verifier.resolve_target("cyc/item.wasm", fetch).unwrap(), None);
+
+  // Bounded depth limit returns LimitExceeded.
+  assert!(matches!(verifier.resolve_target_with_limits("cyc/item.wasm", 1, 64, fetch), Err(IntegrityError::LimitExceeded { kind: "TUF delegation depth", limit: 1, actual: 2 })));
+
+  // Bounded visited roles limit returns LimitExceeded (visited starts with "targets", so limit 2 allows "role-a" and rejects "role-b").
+  assert!(matches!(verifier.resolve_target_with_limits("cyc/item.wasm", 16, 2, fetch), Err(IntegrityError::LimitExceeded { kind: "TUF delegated roles visited", limit: 2, actual: 3 })));
+
+  // Validation rejects reserved names, threshold=0, threshold>keys, unknown key_ids, and mixed paths+hash_prefixes.
+  for reserved in ["targets", "root", "timestamp", "snapshot"] {
+    assert!(matches!(DelegatedRole::new(reserved, vec![a_kp.public_key().key_id()], 1, vec!["a/*".into()], false), Err(IntegrityError::PolicyViolation(_))));
+  }
+  assert!(matches!(DelegatedRole::new("r1", vec![a_kp.public_key().key_id()], 0, vec!["a/*".into()], false), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(DelegatedRole::new("r1", vec![a_kp.public_key().key_id()], 2, vec!["a/*".into()], false), Err(IntegrityError::PolicyViolation(_))));
+  let bad_role = DelegatedRole::new("r1", vec![b_kp.public_key().key_id()], 1, vec!["a/*".into()], false).unwrap();
+  assert!(matches!(TargetsDelegations::new(vec![a_kp.public_key().clone()], vec![bad_role]), Err(IntegrityError::PolicyViolation(_))));
+  let mut mixed = DelegatedRole::new("r1", vec![a_kp.public_key().key_id()], 1, vec!["a/*".into()], false).unwrap();
+  mixed.path_hash_prefixes = vec!["ab".into()];
+  assert!(matches!(TargetsDelegations::new(vec![a_kp.public_key().clone()], vec![mixed]), Err(IntegrityError::PolicyViolation(_))));
 }
