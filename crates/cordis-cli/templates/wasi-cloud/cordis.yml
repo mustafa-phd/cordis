@@ -25,3 +25,8 @@
     - events.>
   allowed_sql_databases:
     - default
+  # Allow fetching opaque handles and revealing secret values via wasmcloud:secrets:
+  # allowed_secrets:
+  #   - api_key
+  # allowed_secret_reveals:
+  #   - api_key

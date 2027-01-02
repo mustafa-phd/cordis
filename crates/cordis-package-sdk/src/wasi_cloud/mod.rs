@@ -1,4 +1,4 @@
-//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel`, `wasi:blobstore`, `wasi:messaging`, `cordis:sql`) guest wrappers.
+//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel`, `wasi:blobstore`, `wasi:messaging`, `cordis:sql`, `wasmcloud:secrets`) guest wrappers.
 
 #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
 #[doc(hidden)]

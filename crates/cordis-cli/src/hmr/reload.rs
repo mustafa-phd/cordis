@@ -471,11 +471,12 @@ impl WasmHmr {
       loader.clone().with_dependencies(loaded_deps)
     };
     let source = WasmSource::bytes(name.clone(), preread_wasm);
-    let comp = match plugin_loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
-      Ok(Some(c)) => c,
-      Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
-      Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
-    };
+    let comp =
+      match plugin_loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, tuf_metadata: None }).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
+        Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
+      };
     let (digest, obs) =
       (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new));
     let replace_res = (|| -> Result<_, String> {

@@ -47,6 +47,12 @@ pub struct WorkerConfig {
   pub provenance_max_age_secs: Option<u64>,
   #[serde(default)]
   pub provenance_min_finished_on_unix_secs: Option<u64>,
+  #[serde(default)]
+  pub require_tuf: bool,
+  #[serde(default)]
+  pub tuf_state: Option<String>,
+  #[serde(default)]
+  pub tuf_targets_threshold: Option<usize>,
   pub allow_loopback_http: bool,
   #[serde(default)]
   pub oci_cache_dir: Option<String>,
@@ -63,6 +69,8 @@ pub struct WorkerConfig {
   pub config_overrides: Vec<(String, String)>,
   #[serde(default)]
   pub variables: Vec<(String, String)>,
+  #[serde(default)]
+  pub secrets: Vec<(String, String)>,
   #[serde(default)]
   pub kv_store: Option<String>,
   #[serde(default)]
@@ -206,6 +214,9 @@ impl Default for WorkerConfig {
       provenance_build_types: vec![],
       provenance_max_age_secs: None,
       provenance_min_finished_on_unix_secs: None,
+      require_tuf: false,
+      tuf_state: None,
+      tuf_targets_threshold: None,
       allow_loopback_http: false,
       oci_cache_dir: None,
       oci_ca_cert: None,
@@ -218,6 +229,7 @@ impl Default for WorkerConfig {
       ledger_out: None,
       config_overrides: vec![],
       variables: vec![],
+      secrets: vec![],
       kv_store: None,
       blob_store: None,
       sql_databases: vec![],

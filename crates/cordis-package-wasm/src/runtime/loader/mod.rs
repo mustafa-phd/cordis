@@ -17,9 +17,10 @@ use super::{
   store::{CompiledWasiPolicy, WasmStoreState},
 };
 use crate::signature::{
-  CachedProvenance, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, TrustStore, VerifiedProvenanceCacheKey, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope,
-  WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, map_provenance_err, reject_unbound_policy_overrides, revalidate_cached_signer_at, verified_sig_cache_key,
-  verify_wasm_envelope_cached_with_precomputed_digest_at, verify_wasm_provenance_cached_at, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  CachedProvenance, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, TrustStore, TufFreshnessPolicy, TufMetadataBundle, TufMetadataState, VerifiedProvenanceCacheKey, VerifiedSigCacheKey,
+  VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, discover_tuf_bundle_in_dir, load_tuf_state, manifest_canonical_digest, map_provenance_err,
+  reject_unbound_policy_overrides, revalidate_cached_signer_at, save_tuf_state_atomic, verified_sig_cache_key, verify_tuf_bundle_for_wasm_at, verify_wasm_envelope_cached_with_precomputed_digest_at,
+  verify_wasm_provenance_cached_at, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use crate::{
   abi::WasmLogSink,
@@ -184,6 +185,7 @@ pub struct CompileOptions {
   pub envelope: Option<WasmSignedEnvelope>,
   pub manifest: Option<WasmPluginManifest>,
   pub provenance: Option<DsseEnvelope>,
+  pub tuf_metadata: Option<TufMetadataBundle>,
   pub skip_if_digest: Option<Blake3Hash>,
 }
 /// Options for building a Cordis [`Component`] via [`WasmPluginLoader::into_component`].
@@ -230,6 +232,8 @@ pub struct WasmPluginLoader {
   verified_signatures: Arc<Mutex<LruCache<VerifiedSigCacheKey, ()>>>,
   provenance_policy: Option<Arc<SlsaProvenancePolicy>>,
   verified_provenances: Arc<Mutex<LruCache<VerifiedProvenanceCacheKey, CachedProvenance>>>,
+  tuf_policy: Option<Arc<TufFreshnessPolicy>>,
+  tuf_state: Arc<Mutex<TufMetadataState>>,
   clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
   ledger: Arc<Mutex<IntegrityLedger>>,
   component_cache: Arc<Mutex<ComponentCache>>,
@@ -283,6 +287,7 @@ impl CompileOptions {
     with_envelope(envelope: WasmSignedEnvelope) => envelope = Some(envelope);
     with_manifest(manifest: WasmPluginManifest) => manifest = Some(manifest);
     with_provenance(provenance: DsseEnvelope) => provenance = Some(provenance);
+    with_tuf_metadata(tuf_metadata: TufMetadataBundle) => tuf_metadata = Some(tuf_metadata);
     with_skip_if_digest(digest: Option<Blake3Hash>) => skip_if_digest = digest;
   }
 }
@@ -375,6 +380,8 @@ impl WasmPluginLoader {
       verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
       provenance_policy: None,
       verified_provenances: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
+      tuf_policy: None,
+      tuf_state: Arc::new(Mutex::new(TufMetadataState::new())),
       clock: None,
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(ComponentCache::with_capacity(cap))),
@@ -418,6 +425,17 @@ impl WasmPluginLoader {
     self.provenance_policy = Some(Arc::new(policy));
     self.verified_provenances = Arc::new(Mutex::new(LruCache::with_capacity(cap)));
     self
+  }
+  /// Enables TUF Timestamp -> Snapshot -> Targets freshness and rollback verification.
+  /// If `policy.state_path` is set and exists on disk, persisted rollback state is loaded immediately.
+  pub fn with_tuf_policy(mut self, policy: TufFreshnessPolicy) -> Result<Self, WasmHostError> {
+    let initial = match policy.state_path.as_deref() {
+      Some(p) => load_tuf_state(p).map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("failed to load persisted TUF state: {e}") })?,
+      None => TufMetadataState::new(),
+    };
+    self.tuf_policy = Some(Arc::new(policy));
+    self.tuf_state = Arc::new(Mutex::new(initial));
+    Ok(self)
   }
   /// Overrides the Unix-second wall clock used for signature and SLSA provenance freshness checks.
   pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
@@ -512,6 +530,8 @@ impl WasmPluginLoader {
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
     provenance_policy(&self) -> Option<&SlsaProvenancePolicy> => self.provenance_policy.as_deref();
+    tuf_policy(&self) -> Option<&TufFreshnessPolicy> => self.tuf_policy.as_deref();
+    tuf_state(&self) -> TufMetadataState => lock(&self.tuf_state).clone();
     ledger_snapshot(&self) -> IntegrityLedger => lock(&self.ledger).clone();
     ledger_len(&self) -> usize => lock(&self.ledger).len();
     verify_ledger(&self) -> Result<(), IntegrityError> => lock(&self.ledger).verify();

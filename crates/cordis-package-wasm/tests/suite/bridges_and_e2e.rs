@@ -167,8 +167,14 @@ async fn trust_ceilings_and_manifestless_strict_enforcement() {
     .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: WasmCapabilitySet::default() });
   let ctx = Context::new();
   let _disp = ctx.provide_named(svc_name, Arc::new(WasmRpcService::new(svc_name, |_m, _p| Box::pin(async { Ok(b"pong".to_vec()) })))).unwrap();
-  let compiled_detached =
-    compile_bytes(&loader, &manifest.name, wasm.clone(), CompileOptions { envelope: Some(bound_env.clone()), provenance: None, manifest: Some(manifest.clone()), skip_if_digest: None }).await.unwrap();
+  let compiled_detached = compile_bytes(
+    &loader,
+    &manifest.name,
+    wasm.clone(),
+    CompileOptions { envelope: Some(bound_env.clone()), provenance: None, manifest: Some(manifest.clone()), skip_if_digest: None, tuf_metadata: None },
+  )
+  .await
+  .unwrap();
   assert_eq!(compiled_detached.signer_key_id(), Some(key_id));
   let (f_det, h_det, _) = mount_plugin(&ctx, &loader, compiled_detached, Some(manifest.clone()), Inject::from_names([svc_name])).await;
   assert_eq!(h_det.call_service("self", "run", Vec::new()).await.unwrap(), b"pong");
