@@ -49,6 +49,7 @@ getrandom = "0.4"
 http = "1"
 httpdate = "1"
 lexopt = "0.3"
+log = { version = "0.4", features = ["std"] }
 memchr = "2"
 notify = "8"
 ntex = { version = "4.13.2", default-features = false }
@@ -59,6 +60,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 rustix = { version = "1.1", default-features = false, features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
 saphyr-parser = "0.0.6"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

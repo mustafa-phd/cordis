@@ -286,7 +286,7 @@ impl JobState {
     pub(super) name_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.name.clone()),
     pub(super) group_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.group.clone()),
     pub(super) overlap_policy -> OverlapPolicy: |s| s.with_opts(|o| o.overlap).flatten().unwrap_or_default(),
-    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay, TimerKind::Custom][s.kind.load(Ordering::Acquire).min(5) as usize],
+    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay][s.kind.load(Ordering::Acquire).min(4) as usize],
     pub(super) has_reached_max_runs -> bool: |s| s.with_opts(|o| o.max_runs).flatten().is_some_and(|max| s.runs() >= max),
     pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.signal.is_aborted(),
     pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),

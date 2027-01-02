@@ -358,6 +358,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "cap-primitives"
@@ -550,7 +553,6 @@ dependencies = [
  "fast-glob",
  "futures-util",
  "notify",
- "percent-encoding",
  "rustix",
  "serde",
  "serde_json",
@@ -575,9 +577,9 @@ dependencies = [
  "memchr",
  "ntex",
  "ntex-httparse",
- "percent-encoding",
  "rustls",
  "rustls-native-certs",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -613,6 +615,8 @@ dependencies = [
  "cordis-core",
  "cordis-fs",
  "cordis-integrity",
+ "flate2",
+ "log",
  "postcard",
  "serde",
  "serde_json",
@@ -625,6 +629,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-integrity",
  "cordis-package-wasm",
+ "http",
  "postcard",
  "serde",
  "serde_json",
@@ -660,7 +665,9 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
+ "chacha20poly1305",
  "cordis-core",
  "cordis-fs",
  "cordis-http",
@@ -668,6 +675,7 @@ dependencies = [
  "cordis-spec",
  "cordis-ssr",
  "futures-util",
+ "getrandom 0.4.4",
  "httpdate",
  "ntex",
  "percent-encoding",
@@ -694,6 +702,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "chacha20poly1305",
  "cordis-integrity",
  "futures-util",
  "getrandom 0.4.4",

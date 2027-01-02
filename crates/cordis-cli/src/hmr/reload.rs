@@ -536,8 +536,10 @@ impl WasmHmr {
         return compile_err(&name, er.to_string());
       }
     };
-    let (digest, obs) =
-      (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new));
+    let (digest, obs) = (
+      comp.composition_state_digest(),
+      (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new),
+    );
     let replace_res = (|| -> Result<_, String> {
       let nc =
         plugin_loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }).map_err(|e| e.to_string())?;

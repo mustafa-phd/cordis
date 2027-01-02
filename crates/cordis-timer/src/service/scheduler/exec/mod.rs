@@ -127,8 +127,7 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 type StartInvoke<T> = Option<Result<T, Box<dyn std::any::Any + Send>>>;
 pub(super) fn is_run_vetoed(ctx: &Context, state: &JobState, fire_time_ms: i64, scheduled_fire_time_ms: i64, is_manual_trigger: bool) -> bool {
-  let payload = TimerVetoPayload::new(state, fire_time_ms, scheduled_fire_time_ms, is_manual_trigger, state.runs());
-  match ctx.bail::<TimerVetoEvent, String>(&payload) {
+  match ctx.bail_with::<TimerVetoEvent, String>(|| TimerVetoPayload::new(state, fire_time_ms, scheduled_fire_time_ms, is_manual_trigger, state.runs())) {
     Ok(Some(_)) => true,
     Ok(None) => false,
     Err(err) => {

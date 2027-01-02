@@ -8,15 +8,14 @@ use crate::oci::{
 };
 use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy};
 use crate::signing::write_file_atomic;
-use crate::trust::with_tuf_state_lock;
 use crate::wasm_host::{ManifestCheckMode, load_wasm_manifest_file, verify_wasm_bundle_envelope};
 use crate::{MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, encode_postcard};
 use cordis_fs::{create_dir_all_nofollow, non_empty_parent, read_bounded_bytes, resolve_relative_path};
 use cordis_http::{Bytes, RequestBody};
 use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_optional_sidecar, find_wasm_sidecar_manifest};
 use cordis_package_wasm::{
-  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, MAX_TUF_METADATA_BYTES, SlsaProvenancePolicy, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufMetadataBundle, load_tuf_state,
-  save_tuf_state_atomic, validate_wasm_component_header, verify_tuf_bundle_for_wasm_at, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, MAX_TUF_METADATA_BYTES, SlsaProvenancePolicy, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufMetadataBundle, update_tuf_state_locked,
+  validate_wasm_component_header, verify_tuf_bundle_for_wasm_at, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use futures_util::future::try_join_all;
 use std::collections::BTreeMap;
@@ -440,13 +439,9 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
         let now = cordis_integrity::current_unix_secs("run_oci_pull").map_err(|e| e.to_string())?;
         let threshold = opts.tuf_targets_threshold.unwrap_or(1);
         let ref_label = opts.reference.clone();
-        with_tuf_state_lock(&state_path, || {
-          let mut tuf_state = load_tuf_state(&state_path).map_err(|e| format!("failed to load TUF rollback state `{}`: {e}", state_path.display()))?;
-          verify_tuf_bundle_for_wasm_at(store, &mut tuf_state, &bundle, &target_path, &wasm_bytes, threshold, now)
-            .map_err(|e| format!("TUF freshness verification failed for OCI artifact `{ref_label}`: {e}"))?;
-          save_tuf_state_atomic(&state_path, &tuf_state).map_err(|e| format!("failed to persist TUF rollback state `{}`: {e}", state_path.display()))?;
-          Ok(())
-        })?;
+        let mut tuf_state = cordis_integrity::TufMetadataState::new();
+        update_tuf_state_locked(&state_path, &mut tuf_state, |state| verify_tuf_bundle_for_wasm_at(store, state, &bundle, &target_path, &wasm_bytes, threshold, now))
+          .map_err(|e| format!("TUF freshness verification failed for OCI artifact `{ref_label}`: {e}"))?;
         true
       } else {
         false

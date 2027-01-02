@@ -680,7 +680,6 @@ fn timer_map_timer_kind_covers_custom_and_wire_roundtrip() {
   assert_eq!(map_timer_kind(TimerKind::Every), WireTimerKind::Every);
   assert_eq!(map_timer_kind(TimerKind::FixedDelay), WireTimerKind::Every);
   assert_eq!(map_timer_kind(TimerKind::Cron), WireTimerKind::Cron);
-  assert_eq!(map_timer_kind(TimerKind::Custom), WireTimerKind::Custom);
 
   let encoded = encode_postcard(&WireTimerKind::Custom).unwrap();
   assert_eq!(encoded, vec![3]);

@@ -761,3 +761,46 @@ fn bench_reclaim_and_prune_contention() {
     }
   }
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --test perf_bench bench_veto_no_listener_hot_path -- --ignored --nocapture"]
+fn bench_veto_no_listener_hot_path() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+  let _guard = rt.enter();
+  let root = Context::new();
+  let timer = TimerService;
+  let _sentinel = timer.after_in(&root, Duration::from_secs(86_400), async {});
+
+  // Named + grouped repeating timer fired via rapid interval ticks with NO TimerVetoEvent listener.
+  // Each tick calls `is_run_vetoed`, which previously cloned `name` and `group` `Arc<str>` into `TimerVetoPayload` unconditionally.
+  let fired = Arc::new(AtomicUsize::new(0));
+  let f = Arc::clone(&fired);
+  let handle = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(1)), JobOptions::new().with_name("veto-hot-job").with_group("veto-hot-group"), move || {
+      let f = Arc::clone(&f);
+      async move {
+        f.fetch_add(1, Ordering::Relaxed);
+      }
+    })
+    .unwrap();
+
+  let _ = bench_median("named_grouped_every_200_fires_no_veto", 9, 20, || {
+    let target = fired.load(Ordering::Relaxed) + 200;
+    rt.block_on(async {
+      for _ in 0..200 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+      }
+      while fired.load(Ordering::Relaxed) < target {
+        tokio::task::yield_now().await;
+      }
+    });
+    black_box(fired.load(Ordering::Relaxed));
+  });
+
+  handle.cancel();
+  rt.block_on(async {
+    let _ = timer.drain(Some(Duration::from_secs(1))).await;
+    root.fiber().dispose().await.unwrap();
+  });
+}
