@@ -1884,6 +1884,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       tcp_nodelay: None,
       tcp_keepalive: None,
       capture_trailers: None,
+      capture_timing: None,
       allow_data_urls: None,
       file_root: None,
       cache: None,

@@ -247,6 +247,69 @@ async fn http1_upgrade_respects_ssrf_block_private_ips() {
 }
 
 #[tokio::test]
+async fn http1_upgrade_releases_worker_permit_on_handoff() {
+  use cordis_http::NtexTransportConfig;
+  use std::time::Duration;
+
+  const MAX_IN_FLIGHT: usize = 2;
+  const UPGRADE_COUNT: usize = MAX_IN_FLIGHT + 1;
+
+  let upgrade_srv = spawn_raw_server(|mut stream| async move {
+    let _req = read_http_head_async(&mut stream).await;
+    stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: permit-proto\r\n\r\nREADY").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut ping = [0u8; 4];
+    if stream.read_exact(&mut ping).await.is_ok() {
+      let _ = stream.write_all(&ping).await;
+      let _ = stream.flush().await;
+    }
+    let mut drain = [0u8; 8];
+    let _ = stream.read(&mut drain).await;
+  })
+  .await;
+
+  let ok_srv = spawn_ok_server(b"regular-http-ok").await;
+
+  // Single worker with a tight max_in_flight_per_worker limit.
+  let (_ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).max_in_flight_per_worker(MAX_IN_FLIGHT));
+  let upgrade_url = format!("http://127.0.0.1:{}/upgrade", upgrade_srv.addr().port());
+  let ok_url = format!("http://127.0.0.1:{}/regular", ok_srv.addr().port());
+
+  // Open more active upgraded connections than max_in_flight_per_worker and keep them all alive.
+  let mut upgraded_conns = Vec::with_capacity(UPGRADE_COUNT);
+  for _ in 0..UPGRADE_COUNT {
+    let resp = tokio::time::timeout(Duration::from_secs(5), http.get(&upgrade_url).header("Connection", "Upgrade").header("Upgrade", "permit-proto").send())
+      .await
+      .expect("upgrade handshake must not deadlock on worker permits")
+      .unwrap();
+    assert_eq!(resp.status, 101);
+    let mut up = resp.upgrade().await.expect("expected upgraded stream");
+    let mut ready = [0u8; 5];
+    up.read_exact(&mut ready).await.unwrap();
+    assert_eq!(&ready, b"READY");
+    upgraded_conns.push(up);
+  }
+
+  // While all upgraded connections remain open (exceeding max_in_flight_per_worker),
+  // subsequent regular HTTP requests on the same client/worker must complete promptly.
+  for _ in 0..4 {
+    let resp = tokio::time::timeout(Duration::from_secs(5), http.get(&ok_url).send()).await.expect("regular HTTP request must not block when upgraded connections exceed max_in_flight").unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "regular-http-ok");
+  }
+
+  // Verify the upgraded connections are still alive and bidirectionally usable, then shut down cleanly.
+  for mut up in upgraded_conns {
+    up.write_all(b"PING").await.unwrap();
+    up.flush().await.unwrap();
+    let mut echo = [0u8; 4];
+    up.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"PING");
+    up.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test]
 async fn http_proxy_fragmented_101_upgrade_switches_to_passthrough() {
   let proxy = spawn_raw_server(|mut stream| async move {
     stream.set_nodelay(true).unwrap();

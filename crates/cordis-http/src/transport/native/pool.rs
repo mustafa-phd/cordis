@@ -3,7 +3,7 @@ use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnec
 use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, UpgradeIoSlot};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
-use super::connect::{ClientTrailerHooks, HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
+use super::connect::{ClientTrailerHooks, ConnectTimingMap, ConnectTimingStore, HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
 use crate::AsciiStr;
 use crate::proxy::ProxyScheme;
 use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
@@ -20,7 +20,7 @@ use std::{
 const AUTHORITY_TARGET_CAP: usize = 4096;
 #[cfg(feature = "tls")]
 const TLS_INFO_CACHE_CAP: usize = 256;
-pub(super) type PooledClient = (Client, Option<TlsInfoStore>);
+pub(super) type PooledClient = (Client, Option<TlsInfoStore>, Option<ConnectTimingStore>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(in crate::transport) struct TcpSocketOptions {
@@ -57,6 +57,7 @@ pub(super) struct PoolKeyBase {
   pub(super) h2_opts: H2TransportOptions,
   pub(super) no_keep_alive: bool,
   pub(super) capture_trailers: bool,
+  pub(super) capture_timing: bool,
   pub(super) idle_secs: u16,
   pub(super) max_idle_per_host: usize,
   pub(super) block_private_ips: bool,
@@ -389,6 +390,7 @@ fn build_client_for_key(
     h2_opts,
     no_keep_alive: no_ka,
     capture_trailers,
+    capture_timing,
     idle_secs,
     max_idle_per_host,
     block_private_ips: bp,
@@ -437,27 +439,57 @@ fn build_client_for_key(
       None
     }
   };
+  let new_timing_store = || -> Option<ConnectTimingStore> { capture_timing.then(|| Rc::new(RefCell::new(ConnectTimingMap::default()))) };
   match (key.unix_socket, key.target, &init.proxy) {
     #[cfg(unix)]
     (Some(uds_path), _, _) => {
-      let store = new_tls_store();
-      (build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers, store.clone()), store)
+      let (store, tstore) = (new_tls_store(), new_timing_store());
+      (
+        build_ntex_client(
+          UnixSocketConnector { path: uds_path.to_owned() },
+          tls,
+          cfg("cordis-http-uds-noka", "cordis-http-uds"),
+          connect_to,
+          true,
+          http_version,
+          trailers,
+          store.clone(),
+          tstore.clone(),
+        ),
+        store,
+        tstore,
+      )
     }
     (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
       let conn = SocksProxyConnector { base: pbase(p, false, pa), proxy: p.clone() };
-      let store = new_tls_store();
-      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone()), store)
+      let (store, tstore) = (new_tls_store(), new_timing_store());
+      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()), store, tstore)
     }
     (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
       let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), proxy: p.clone() };
-      let store = new_tls_store();
-      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone()), store)
+      let (store, tstore) = (new_tls_store(), new_timing_store());
+      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()), store, tstore)
     }
     (_, Some(PoolTarget { is_https: false, scheme, addrs: pa, .. }), Some(p)) => {
-      (build_ntex_client(HttpProxyConnector(pbase(p, scheme.is_https(), pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers, None), None)
+      let tstore = new_timing_store();
+      (
+        build_ntex_client(
+          HttpProxyConnector(pbase(p, scheme.is_https(), pa)),
+          tls,
+          cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"),
+          connect_to,
+          false,
+          http_version,
+          trailers,
+          None,
+          tstore.clone(),
+        ),
+        None,
+        tstore,
+      )
     }
     _ => {
-      let store = new_tls_store();
+      let (store, tstore) = (new_tls_store(), new_timing_store());
       (
         build_ntex_client(
           HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
@@ -468,8 +500,10 @@ fn build_client_for_key(
           http_version,
           trailers,
           store.clone(),
+          tstore.clone(),
         ),
         store,
+        tstore,
       )
     }
   }

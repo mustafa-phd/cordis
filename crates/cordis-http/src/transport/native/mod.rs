@@ -45,7 +45,7 @@ struct LocalPermits {
   waiter: Cell<Option<Waker>>,
 }
 
-struct LocalPermit(Rc<LocalPermits>);
+pub(super) struct LocalPermit(Rc<LocalPermits>);
 
 impl Drop for LocalPermit {
   fn drop(&mut self) {
@@ -284,8 +284,7 @@ impl NtexHttpTransport {
                   if !reply.is_closed() {
                     let env_cl = Rc::clone(&env);
                     drop(ntex::rt::spawn(async move {
-                      let _permit = permit;
-                      execute_fetch(env_cl, url, init, header_replay, tls, tls_digest, capture_tls_info, reply).await;
+                      execute_fetch(env_cl, url, init, header_replay, tls, tls_digest, capture_tls_info, reply, permit).await;
                     }));
                   }
                 }

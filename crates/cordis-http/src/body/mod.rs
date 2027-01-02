@@ -16,7 +16,7 @@ use crate::{error::HttpError, headers::HttpHeaders};
 use bytes::Bytes;
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, future::Future, pin::Pin};
+use std::{borrow::Cow, future::Future, pin::Pin, time::Duration};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
@@ -128,6 +128,37 @@ pub fn ready_trailers(trailers: Option<HttpHeaders>) -> TrailersFuture {
 pub struct HttpRequestMeta {
   pub method: Cow<'static, str>,
   pub url: String,
+}
+
+/// Monotonic phase timing breakdown for an HTTP request/response exchange.
+///
+/// Populated only when `capture_timing(true)` is enabled on [`crate::HttpConfig`]
+/// or [`crate::RequestConfig`]; zero overhead when disabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HttpTiming {
+  /// Time spent resolving DNS for the target (or proxy) host, if DNS lookup occurred.
+  pub dns_lookup: Option<Duration>,
+  /// Time spent establishing the TCP (or Unix socket / tunnel) connection, if a new connection was dialed.
+  pub tcp_connect: Option<Duration>,
+  /// Time spent completing the TLS handshake, if TLS was negotiated on a new connection.
+  pub tls_handshake: Option<Duration>,
+  /// Time from request start until response headers (first byte) were received.
+  pub ttfb: Duration,
+  /// Total elapsed duration for the request up to response handoff.
+  pub total: Duration,
+}
+
+impl HttpTiming {
+  /// Elapsed time spent waiting for the upstream server response after DNS, TCP, and TLS setup.
+  pub fn upstream_wait(&self) -> Duration {
+    let setup = self.dns_lookup.unwrap_or_default().saturating_add(self.tcp_connect.unwrap_or_default()).saturating_add(self.tls_handshake.unwrap_or_default());
+    self.ttfb.saturating_sub(setup)
+  }
+
+  /// Returns `true` when neither a new TCP connection nor a new TLS handshake was performed.
+  pub fn is_reused_connection(&self) -> bool {
+    self.tcp_connect.is_none() && self.tls_handshake.is_none()
+  }
 }
 
 #[derive(Default)]
