@@ -98,6 +98,7 @@ enum FatalKind {
   MaxDepth,
   MaxNodes,
   UnresolvedRef(Span),
+  InvalidSchema(Span),
 }
 impl FatalKind {
   const fn code(self) -> SchemaErrorCode {
@@ -106,6 +107,7 @@ impl FatalKind {
       Self::MaxDepth => SchemaErrorCode::MaxDepthExceeded,
       Self::MaxNodes => SchemaErrorCode::MaxNodesExceeded,
       Self::UnresolvedRef(_) => SchemaErrorCode::UnresolvedRef,
+      Self::InvalidSchema(_) => SchemaErrorCode::InvalidSchema,
     }
   }
 }
@@ -160,6 +162,26 @@ fn into_schema_error(schema: &CompiledSchema, raw: EvalErr) -> SchemaError {
 #[inline(always)]
 fn err_plain<const SILENT: bool>(code: SchemaErrorCode, msg: impl FnOnce() -> String) -> EvalErr {
   EvalErr::Mismatch((!SILENT).then(|| Box::new((Vec::new(), ErrBody::Msg(code, msg())))))
+}
+#[cold]
+fn err_type<const SILENT: bool>(expected: &str, got: &ConfigValue) -> EvalErr {
+  err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {expected}, got {}", got.kind()))
+}
+#[cold]
+fn err_non_finite<const SILENT: bool>(f: f64) -> EvalErr {
+  err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}"))
+}
+#[cold]
+fn err_unknown_field<const SILENT: bool>(field: &str) -> EvalErr {
+  err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{field}\""))
+}
+#[cold]
+fn err_one_of_ambiguous<const SILENT: bool>(val: &ConfigValue) -> EvalErr {
+  err_plain::<SILENT>(SchemaErrorCode::OneOfAmbiguous, || format!("value matched more than one oneOf variant for a {}", val.kind()))
+}
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn check_depth(d: usize) -> Result<(), EvalErr> {
+  if d >= MAX_SCHEMA_DEPTH { Err(EvalErr::Fatal(FatalKind::MaxDepth)) } else { Ok(()) }
 }
 #[cold]
 #[inline(never)]
@@ -242,7 +264,7 @@ fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64,
       let (c, m) = float_int_err(f).unwrap_or_else(|| bnd(&f, f as i64));
       return Err(err_plain::<SILENT>(c, || m));
     }
-    _ => return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected number, got {}", val.kind()))),
+    _ => return Err(err_type::<SILENT>("number", val)),
   };
   mult.filter(|&s| s <= 0 || i % s != 0).map_or(Ok(()), |s| {
     Err(err_plain::<SILENT>(if s <= 0 { SchemaErrorCode::InvalidSchema } else { SchemaErrorCode::MultipleOf }, || {
@@ -394,12 +416,12 @@ impl CompiledMult {
 }
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64, u8), mult: Option<CompiledMult>) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
-    ConfigValue::Float(f) if !f.is_finite() => return Err(err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}"))),
+    ConfigValue::Float(f) if !f.is_finite() => return Err(err_non_finite::<SILENT>(f)),
     ConfigValue::Float(f) => (f.partial_cmp(&min), f.partial_cmp(&max)),
     ConfigValue::Int(_) if (flags & (NUM_MIN | NUM_MAX)) == 0 => (Some(Ordering::Equal), Some(Ordering::Equal)),
     ConfigValue::Int(i) if i.unsigned_abs() <= (1u64 << 53) => ((i as f64).partial_cmp(&min), (i as f64).partial_cmp(&max)),
     ConfigValue::Int(i) => (cmp_i64_f64(i, min), cmp_i64_f64(i, max)),
-    _ => return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected number, got {}", val.kind()))),
+    _ => return Err(err_type::<SILENT>("number", val)),
   };
   for (has, ord, b, bad, excl, is_min) in
     [((flags & NUM_MIN) != 0, o_min, min, Ordering::Less, (flags & NUM_EMIN) != 0, true), ((flags & NUM_MAX) != 0, o_max, max, Ordering::Greater, (flags & NUM_EMAX) != 0, false)]
@@ -684,7 +706,12 @@ impl CompiledSchema {
       FatalKind::MaxDepth => format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"),
       FatalKind::MaxNodes => format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})"),
       FatalKind::UnresolvedRef(sp) => format!("unresolved schema reference \"{}\"", self.str_at(sp)),
+      FatalKind::InvalidSchema(sp) => self.str_at(sp).to_owned(),
     }
+  }
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn obj_lookup(&self, obj: &CompiledObject) -> Option<&(u64, SlotTable)> {
+    (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize])
   }
   #[inline(always)]
   fn str_at(&self, (s, e): Span) -> &str {
@@ -719,21 +746,21 @@ impl CompiledSchema {
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
     self.eval_val::<false>(0, value, 0, &mut { MAX_EVAL_STEPS }).map_err(|e| into_schema_error(self, e))
   }
-  #[inline]
-  pub fn resolve_cow<'a>(&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  #[inline(always)]
+  fn resolve_opt(&self, value: &ConfigValue) -> Result<Option<ConfigValue>, SchemaError> {
     if self.node_flags[0] == 0 {
-      self.validate(value).map(|()| Cow::Borrowed(value))
+      self.validate(value).map(|()| None)
     } else {
-      self.eval_node::<false, Option<ConfigValue>>(0, value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.map_or(Cow::Borrowed(value), Cow::Owned)).map_err(|e| into_schema_error(self, e))
+      self.eval_node::<false, Option<ConfigValue>>(0, value, 0, &mut { MAX_EVAL_STEPS }).map_err(|e| into_schema_error(self, e))
     }
   }
   #[inline]
+  pub fn resolve_cow<'a>(&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+    self.resolve_opt(value).map(|o| o.map_or(Cow::Borrowed(value), Cow::Owned))
+  }
+  #[inline]
   pub fn resolve_owned(&self, value: ConfigValue) -> Result<ConfigValue, SchemaError> {
-    if self.node_flags[0] == 0 {
-      self.validate(&value).map(|()| value)
-    } else {
-      self.eval_node::<false, Option<ConfigValue>>(0, &value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.unwrap_or(value)).map_err(|e| into_schema_error(self, e))
-    }
+    self.resolve_opt(&value).map(|o| o.unwrap_or(value))
   }
   #[inline]
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {

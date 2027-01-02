@@ -114,15 +114,20 @@ pub(crate) fn deep_equal_budgeted(a: &ConfigValue, b: &ConfigValue, depth: usize
   eq_pair::<true>(a, b, depth, steps)
 }
 #[inline(always)]
+fn charge_budget(depth: usize, steps: &mut usize) -> Result<(), bool> {
+  if depth >= MAX_SCHEMA_DEPTH {
+    return Err(false);
+  }
+  if *steps == 0 {
+    return Err(true);
+  }
+  *steps -= 1;
+  Ok(())
+}
+#[inline(always)]
 fn eq_pair<const BUDGETED: bool>(a: &ConfigValue, b: &ConfigValue, depth: usize, steps: &mut usize) -> Result<bool, bool> {
   if BUDGETED {
-    if depth >= MAX_SCHEMA_DEPTH {
-      return Err(false);
-    }
-    if *steps == 0 {
-      return Err(true);
-    }
-    *steps -= 1;
+    charge_budget(depth, steps)?;
   }
   eq_flat(a, b).map_or_else(|| eq_containers::<BUDGETED>(a, b, depth, steps), Ok)
 }
@@ -229,13 +234,7 @@ fn eq_loop(a: &ConfigValue, b: &ConfigValue) -> bool {
   true
 }
 pub(crate) fn hash_config_value_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize) -> Result<u64, bool> {
-  if depth >= MAX_SCHEMA_DEPTH {
-    return Err(false);
-  }
-  if *steps == 0 {
-    return Err(true);
-  }
-  *steps -= 1;
+  charge_budget(depth, steps)?;
   let hi = |i: i64| wymix((i as u64) ^ seed, 0xe703_7ed1_a0b4_28db);
   Ok(match v {
     ConfigValue::Null => wymix(0x1001, seed),

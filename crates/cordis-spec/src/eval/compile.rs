@@ -88,6 +88,23 @@ impl CompiledSchema {
   fn alloc_node(&mut self) -> u32 {
     (self.node_names.push("schema"), self.node_flags.push(0), push_idx(&mut self.nodes, CompiledNode::Boolean)).2
   }
+  fn try_alloc_node(&mut self) -> Option<u32> {
+    (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())
+  }
+  fn check_depth_limit(&mut self, idx: usize, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+      self.nodes[idx] = CompiledNode::Limit(false);
+      self.node_names[idx] = "schema";
+      true
+    } else {
+      false
+    }
+  }
+  fn resolve_dep_trigger(&mut self, fs: usize, flen: usize, key: &str) -> (u32, Span) {
+    let trig_field = self.find_field_idx(fs, flen, key).unwrap_or(NO_IDX);
+    let trig_span = if trig_field != NO_IDX { self.fields[fs + trig_field as usize].0 } else { self.push_str(key) };
+    (trig_field, trig_span)
+  }
   pub(super) fn compile_from(schema: &SchemaType) -> Self {
     let mut c = Self {
       nodes: Vec::with_capacity(64),
@@ -185,8 +202,7 @@ impl CompiledSchema {
         (((im & tm) | em) & 63) | ((im | tm | em) & MASK_FATAL)
       }
       CompiledNode::Not(inner) => 63 | (masks[inner as usize] & MASK_FATAL),
-      CompiledNode::InvalidSchema(_) => 63,
-      CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63 | MASK_FATAL,
+      CompiledNode::InvalidSchema(_) | CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63 | MASK_FATAL,
     }
   }
   fn compute_union_kind_masks(&mut self, has_refs: bool) {
@@ -321,8 +337,8 @@ impl CompiledSchema {
       _ => {}
     }
   }
-  fn propagate_ancestors<const ALL: bool, T>(&self, state: &mut [T], is_set: fn(&T) -> bool, set: fn(&mut T)) {
-    if !state.iter().any(is_set) {
+  fn propagate_ancestors<const ALL: bool, T>(&self, state: &mut [T], is_set: impl Fn(&T) -> bool, set: impl Fn(&mut T)) {
+    if !state.iter().any(&is_set) {
       return;
     }
     let n = self.nodes.len();
@@ -354,13 +370,13 @@ impl CompiledSchema {
   }
   fn propagate_node_flags(&mut self) {
     let mut flags = std::mem::take(&mut self.node_flags);
-    self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_RESOLVE) != 0, |f| *f |= FLAG_RESOLVE);
-    self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_TRANSFORM) != 0, |f| *f |= FLAG_TRANSFORM);
-    self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_CUSTOM_TRANSFORM) != 0, |f| *f |= FLAG_CUSTOM_TRANSFORM);
+    for bit in [FLAG_RESOLVE, FLAG_TRANSFORM, FLAG_CUSTOM_TRANSFORM] {
+      self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & bit) != 0, |f| *f |= bit);
+    }
     self.node_flags = flags;
   }
   fn compile_node<'a>(&mut self, s: &'a SchemaType, d: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(u32, u8)> {
-    let idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+    let idx = self.try_alloc_node()?;
     Some((idx, self.compile_into_slot(idx as usize, s, d, defs, hr)?))
   }
   fn compile_contains<'a>(
@@ -371,13 +387,11 @@ impl CompiledSchema {
     Some(push_idx(&mut self.tuple_contains, (cn, min_contains.unwrap_or(1), max_contains.unwrap_or(usize::MAX))))
   }
   fn compile_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
-    if depth >= MAX_SCHEMA_DEPTH {
-      self.nodes[idx] = CompiledNode::Limit(false);
-      self.node_names[idx] = "schema";
+    if self.check_depth_limit(idx, depth) {
       return Some(0);
     }
     if let Some(fb) = schema.fallback_value() {
-      let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+      let inner_idx = self.try_alloc_node()?;
       let flags = self.compile_hooks_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)? | FLAG_TRANSFORM;
       let fi = push_idx(&mut self.fallbacks, (inner_idx, fb.clone()));
       (self.node_names[idx], self.nodes[idx], self.node_flags[idx]) = (schema.name(), CompiledNode::Fallback(fi), flags);
@@ -386,13 +400,11 @@ impl CompiledSchema {
     self.compile_hooks_into_slot(idx, schema, depth, defs, hr)
   }
   fn compile_hooks_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
-    if depth >= MAX_SCHEMA_DEPTH {
-      self.nodes[idx] = CompiledNode::Limit(false);
-      self.node_names[idx] = "schema";
+    if self.check_depth_limit(idx, depth) {
       return Some(0);
     }
     if let Some(hooks) = schema.hooks() {
-      let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+      let inner_idx = self.try_alloc_node()?;
       let mut flags = self.compile_kind_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)?;
       if hooks.iter().any(|h| matches!(h, SchemaHook::Transform(_))) {
         flags |= FLAG_TRANSFORM | FLAG_CUSTOM_TRANSFORM;
@@ -406,9 +418,7 @@ impl CompiledSchema {
     self.compile_kind_into_slot(idx, schema, depth, defs, hr)
   }
   fn compile_kind_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
-    if depth >= MAX_SCHEMA_DEPTH {
-      self.nodes[idx] = CompiledNode::Limit(false);
-      self.node_names[idx] = "schema";
+    if self.check_depth_limit(idx, depth) {
       return Some(0);
     }
     self.node_names[idx] = schema.name();
@@ -520,8 +530,7 @@ impl CompiledSchema {
           .map_or(NO_IDX, |s| push_idx(&mut self.obj_lookups, (s, SlotTable::build(flen, |i| hash_str_with_seed(&st[fs_s[i].0.0 as usize..fs_s[i].0.1 as usize], s)))));
         let dep_start = self.dep_reqs.len() as u32;
         for (t, r) in dependent_required.iter().filter(|(_, r)| !r.is_empty()) {
-          let trig_field = self.find_field_idx(fs, flen, t).unwrap_or(NO_IDX);
-          let trig_span = if trig_field != NO_IDX { self.fields[fs + trig_field as usize].0 } else { self.push_str(t) };
+          let (trig_field, trig_span) = self.resolve_dep_trigger(fs, flen, t);
           let (mut req_mask_off, extra_start) = (NO_IDX, self.str_spans.len() as u32);
           for req in r {
             if let Some(fi) = self.find_field_idx(fs, flen, req) {
@@ -539,8 +548,7 @@ impl CompiledSchema {
         }
         let dep_s_start = self.dep_schemas.len() as u32;
         for (t, ds) in dependent_schemas {
-          let trig_field = self.find_field_idx(fs, flen, t).unwrap_or(NO_IDX);
-          let trig_span = if trig_field != NO_IDX { self.fields[fs + trig_field as usize].0 } else { self.push_str(t) };
+          let (trig_field, trig_span) = self.resolve_dep_trigger(fs, flen, t);
           let (cn, cfl) = self.compile_node(ds, depth + 1, defs, hr)?;
           any_flags |= cfl;
           self.dep_schemas.push(CompiledDepSchema { trig_field, trig_span, sub_node: cn });
@@ -640,7 +648,7 @@ impl CompiledSchema {
       }
     };
     if coerce && schema.kind().is_coercible() {
-      let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+      let inner_idx = self.try_alloc_node()?;
       (self.node_names[inner_idx as usize], self.nodes[inner_idx as usize], self.node_flags[inner_idx as usize]) = (schema.name(), node, flags);
       let cflags = flags | FLAG_TRANSFORM;
       (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::Coerce(inner_idx), cflags);
