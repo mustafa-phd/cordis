@@ -1,7 +1,7 @@
 use crate::{Headers, Res};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use cordis_integrity::symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -272,6 +272,7 @@ impl SignedCookieJar {
 
 const PRIVATE_COOKIE_KEY_DOMAIN: &[u8] = b"cordis-server:private-cookie-key:v1\0";
 const PRIVATE_COOKIE_AAD_DOMAIN: &[u8] = b"cordis-server:private-cookie:v1\0";
+const PRIVATE_COOKIE_AAD_STACK_CAP: usize = 256;
 const PRIVATE_COOKIE_NONCE_LEN: usize = 24;
 const PRIVATE_COOKIE_TAG_LEN: usize = 16;
 
@@ -282,17 +283,29 @@ pub struct DecryptedCookie {
 }
 
 #[inline]
-fn derive_private_cookie_key(key: &CookieKey) -> Zeroizing<[u8; SYMMETRIC_KEY_LEN]> {
-  Zeroizing::new(*key.keyed_hash(PRIVATE_COOKIE_KEY_DOMAIN).as_bytes())
+fn derive_private_cookie_cipher(key: &CookieKey) -> XChaCha20Poly1305 {
+  let subkey = Zeroizing::new(*key.keyed_hash(PRIVATE_COOKIE_KEY_DOMAIN).as_bytes());
+  XChaCha20Poly1305::new(subkey.as_ref().into())
 }
 
-fn build_private_cookie_aad(name: &str) -> Vec<u8> {
+#[inline]
+fn with_private_cookie_aad<R>(name: &str, f: impl FnOnce(&[u8]) -> R) -> R {
   let nb = name.as_bytes();
-  let mut aad = Vec::with_capacity(PRIVATE_COOKIE_AAD_DOMAIN.len() + 8 + nb.len());
-  aad.extend_from_slice(PRIVATE_COOKIE_AAD_DOMAIN);
-  aad.extend_from_slice(&(nb.len() as u64).to_le_bytes());
-  aad.extend_from_slice(nb);
-  aad
+  let total = PRIVATE_COOKIE_AAD_DOMAIN.len() + 8 + nb.len();
+  if total <= PRIVATE_COOKIE_AAD_STACK_CAP {
+    let mut buf = [0u8; PRIVATE_COOKIE_AAD_STACK_CAP];
+    let pfx_len = PRIVATE_COOKIE_AAD_DOMAIN.len();
+    buf[..pfx_len].copy_from_slice(PRIVATE_COOKIE_AAD_DOMAIN);
+    buf[pfx_len..pfx_len + 8].copy_from_slice(&(nb.len() as u64).to_le_bytes());
+    buf[pfx_len + 8..total].copy_from_slice(nb);
+    f(&buf[..total])
+  } else {
+    let mut aad = Vec::with_capacity(total);
+    aad.extend_from_slice(PRIVATE_COOKIE_AAD_DOMAIN);
+    aad.extend_from_slice(&(nb.len() as u64).to_le_bytes());
+    aad.extend_from_slice(nb);
+    f(&aad)
+  }
 }
 
 fn fill_private_cookie_nonce(buf: &mut [u8; PRIVATE_COOKIE_NONCE_LEN]) -> Res<()> {
@@ -307,50 +320,177 @@ fn fill_private_cookie_nonce(buf: &mut [u8; PRIVATE_COOKIE_NONCE_LEN]) -> Res<()
   }
 }
 
-pub fn encrypt_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> Res<String> {
+fn encrypt_cookie_with_cipher(name: &str, value: &str, cipher: &XChaCha20Poly1305) -> Res<String> {
   let mut nonce_bytes = [0u8; PRIVATE_COOKIE_NONCE_LEN];
   fill_private_cookie_nonce(&mut nonce_bytes)?;
-  let subkey = derive_private_cookie_key(ring.primary());
-  let cipher = XChaCha20Poly1305::new(subkey.as_ref().into());
-  let aad = build_private_cookie_aad(name);
-  let ct = cipher.encrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: value.as_bytes(), aad: &aad }).map_err(|_| crate::ServerError::internal("cookie encryption failed"))?;
-  let mut combined = Vec::with_capacity(PRIVATE_COOKIE_NONCE_LEN + ct.len());
-  combined.extend_from_slice(&nonce_bytes);
-  combined.extend_from_slice(&ct);
-  Ok(URL_SAFE_NO_PAD.encode(combined))
+  let mut buf = Vec::with_capacity(PRIVATE_COOKIE_NONCE_LEN + value.len() + PRIVATE_COOKIE_TAG_LEN);
+  buf.extend_from_slice(&nonce_bytes);
+  buf.extend_from_slice(value.as_bytes());
+  let tag = with_private_cookie_aad(name, |aad| cipher.encrypt_in_place_detached(XNonce::from_slice(&nonce_bytes), aad, &mut buf[PRIVATE_COOKIE_NONCE_LEN..]))
+    .map_err(|_| crate::ServerError::internal("cookie encryption failed"))?;
+  buf.extend_from_slice(tag.as_slice());
+  Ok(URL_SAFE_NO_PAD.encode(&buf))
 }
 
-pub fn decrypt_cookie_value(name: &str, encrypted: &str, ring: &CookieKeyRing) -> Option<DecryptedCookie> {
-  let raw = URL_SAFE_NO_PAD.decode(encrypted).ok()?;
+fn decrypt_cookie_in_place<'a, I>(name: &str, encrypted: &str, primary: &XChaCha20Poly1305, fallbacks: I) -> Option<DecryptedCookie>
+where
+  I: IntoIterator<Item = &'a XChaCha20Poly1305>,
+{
+  let mut raw = URL_SAFE_NO_PAD.decode(encrypted).ok()?;
   if raw.len() < PRIVATE_COOKIE_NONCE_LEN + PRIVATE_COOKIE_TAG_LEN {
     return None;
   }
-  let (nonce_bytes, ct) = raw.split_at(PRIVATE_COOKIE_NONCE_LEN);
-  let nonce = XNonce::from_slice(nonce_bytes);
-  let aad = build_private_cookie_aad(name);
-  let try_key = |key: &CookieKey| -> Option<String> {
-    let subkey = derive_private_cookie_key(key);
-    let cipher = XChaCha20Poly1305::new(subkey.as_ref().into());
-    let pt = cipher.decrypt(nonce, Payload { msg: ct, aad: &aad }).ok()?;
-    String::from_utf8(pt).ok()
-  };
-  if let Some(value) = try_key(ring.primary()) {
-    return Some(DecryptedCookie { value, rotated: false });
+  let ct_end = raw.len() - PRIVATE_COOKIE_TAG_LEN;
+  let mut nonce_bytes = [0u8; PRIVATE_COOKIE_NONCE_LEN];
+  nonce_bytes.copy_from_slice(&raw[..PRIVATE_COOKIE_NONCE_LEN]);
+  let mut tag_bytes = [0u8; PRIVATE_COOKIE_TAG_LEN];
+  tag_bytes.copy_from_slice(&raw[ct_end..]);
+  let nonce = XNonce::from_slice(&nonce_bytes);
+  let tag = Tag::from_slice(&tag_bytes);
+  let rotated = with_private_cookie_aad(name, |aad| {
+    if primary.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
+      return Some(false);
+    }
+    for fb in fallbacks {
+      if fb.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
+        return Some(true);
+      }
+    }
+    None
+  })?;
+  let pt_len = ct_end - PRIVATE_COOKIE_NONCE_LEN;
+  raw.copy_within(PRIVATE_COOKIE_NONCE_LEN..ct_end, 0);
+  raw.truncate(pt_len);
+  let value = String::from_utf8(raw).ok()?;
+  Some(DecryptedCookie { value, rotated })
+}
+
+/// Pre-derived `XChaCha20Poly1305` cipher ring for zero-derivation private cookie encryption/decryption.
+#[derive(Clone)]
+pub struct PrivateCookieKeyRing {
+  primary: XChaCha20Poly1305,
+  fallbacks: Box<[XChaCha20Poly1305]>,
+}
+
+impl std::fmt::Debug for PrivateCookieKeyRing {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PrivateCookieKeyRing").field("fallbacks", &self.fallbacks.len()).finish()
   }
-  ring.fallbacks().iter().find_map(try_key).map(|value| DecryptedCookie { value, rotated: true })
+}
+
+impl PrivateCookieKeyRing {
+  pub fn new(key: &CookieKey) -> Self {
+    Self { primary: derive_private_cookie_cipher(key), fallbacks: Box::new([]) }
+  }
+
+  pub fn from_key_ring(ring: &CookieKeyRing) -> Self {
+    let primary = derive_private_cookie_cipher(ring.primary());
+    let fallbacks = ring.fallbacks().iter().map(derive_private_cookie_cipher).collect::<Vec<_>>().into_boxed_slice();
+    Self { primary, fallbacks }
+  }
+
+  #[inline]
+  pub fn encrypt(&self, name: &str, value: &str) -> Res<String> {
+    encrypt_cookie_with_cipher(name, value, &self.primary)
+  }
+
+  #[inline]
+  pub fn decrypt(&self, name: &str, encrypted: &str) -> Option<DecryptedCookie> {
+    decrypt_cookie_in_place(name, encrypted, &self.primary, self.fallbacks.iter())
+  }
+}
+
+impl From<&CookieKeyRing> for PrivateCookieKeyRing {
+  #[inline]
+  fn from(ring: &CookieKeyRing) -> Self {
+    Self::from_key_ring(ring)
+  }
+}
+
+impl From<CookieKeyRing> for PrivateCookieKeyRing {
+  #[inline]
+  fn from(ring: CookieKeyRing) -> Self {
+    Self::from_key_ring(&ring)
+  }
+}
+
+pub fn encrypt_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> Res<String> {
+  let cipher = derive_private_cookie_cipher(ring.primary());
+  encrypt_cookie_with_cipher(name, value, &cipher)
+}
+
+pub fn decrypt_cookie_value(name: &str, encrypted: &str, ring: &CookieKeyRing) -> Option<DecryptedCookie> {
+  let mut raw = URL_SAFE_NO_PAD.decode(encrypted).ok()?;
+  if raw.len() < PRIVATE_COOKIE_NONCE_LEN + PRIVATE_COOKIE_TAG_LEN {
+    return None;
+  }
+  let ct_end = raw.len() - PRIVATE_COOKIE_TAG_LEN;
+  let mut nonce_bytes = [0u8; PRIVATE_COOKIE_NONCE_LEN];
+  nonce_bytes.copy_from_slice(&raw[..PRIVATE_COOKIE_NONCE_LEN]);
+  let mut tag_bytes = [0u8; PRIVATE_COOKIE_TAG_LEN];
+  tag_bytes.copy_from_slice(&raw[ct_end..]);
+  let nonce = XNonce::from_slice(&nonce_bytes);
+  let tag = Tag::from_slice(&tag_bytes);
+  let rotated = with_private_cookie_aad(name, |aad| {
+    let primary = derive_private_cookie_cipher(ring.primary());
+    if primary.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
+      return Some(false);
+    }
+    for key in ring.fallbacks() {
+      let fb = derive_private_cookie_cipher(key);
+      if fb.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
+        return Some(true);
+      }
+    }
+    None
+  })?;
+  let pt_len = ct_end - PRIVATE_COOKIE_NONCE_LEN;
+  raw.copy_within(PRIVATE_COOKIE_NONCE_LEN..ct_end, 0);
+  raw.truncate(pt_len);
+  let value = String::from_utf8(raw).ok()?;
+  Some(DecryptedCookie { value, rotated })
+}
+
+#[derive(Debug, Clone)]
+enum PrivateCookieRing {
+  PreDerived(Arc<PrivateCookieKeyRing>),
+  Raw(Arc<CookieKeyRing>),
 }
 
 #[derive(Debug, Clone)]
 pub struct PrivateCookieJar {
   jar: CookieJar,
-  ring: Arc<CookieKeyRing>,
+  ring: PrivateCookieRing,
 }
-impl_keyed_jar_common!(PrivateCookieJar);
 
 impl PrivateCookieJar {
   #[inline]
+  pub fn from_jar(jar: CookieJar, ring: Arc<CookieKeyRing>) -> Self {
+    Self { jar, ring: PrivateCookieRing::Raw(ring) }
+  }
+
+  #[inline]
+  pub fn from_private_ring(jar: CookieJar, ring: Arc<PrivateCookieKeyRing>) -> Self {
+    Self { jar, ring: PrivateCookieRing::PreDerived(ring) }
+  }
+
+  pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
+    self.jar = self.jar.remove(name, options);
+    self
+  }
+
+  #[inline]
+  pub(crate) fn into_jar(self) -> CookieJar {
+    self.jar
+  }
+
+  #[inline]
   pub fn get_decrypted(&self, name: &str) -> Option<DecryptedCookie> {
-    decrypt_cookie_value(name, self.jar.get(name)?, &self.ring)
+    let val = self.jar.get(name)?;
+    match &self.ring {
+      PrivateCookieRing::PreDerived(r) => r.decrypt(name, val),
+      PrivateCookieRing::Raw(r) => decrypt_cookie_value(name, val, r),
+    }
   }
 
   #[inline]
@@ -360,7 +500,10 @@ impl PrivateCookieJar {
 
   pub fn add(mut self, name: impl Into<String>, value: impl Into<String>, options: CookieOptions) -> Res<Self> {
     let (name, value) = (name.into(), value.into());
-    let encrypted = encrypt_cookie_value(&name, &value, &self.ring)?;
+    let encrypted = match &self.ring {
+      PrivateCookieRing::PreDerived(r) => r.encrypt(&name, &value)?,
+      PrivateCookieRing::Raw(r) => encrypt_cookie_value(&name, &value, r)?,
+    };
     self.jar = self.jar.add(name, encrypted, options);
     Ok(self)
   }

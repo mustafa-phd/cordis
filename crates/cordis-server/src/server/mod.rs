@@ -1,3 +1,5 @@
+#[cfg(feature = "ssr")]
+mod actions;
 pub(crate) mod dispatch;
 mod group;
 mod ntex;
@@ -6,6 +8,8 @@ mod state;
 #[cfg(unix)]
 pub mod unix_socket;
 
+#[cfg(feature = "ssr")]
+pub use actions::{ServerActionOptions, server_action_handler, server_action_handler_with_options};
 pub use group::{RouteGroup, RouteHooks};
 pub(in crate::runtime) use ntex::{EarlyHintsSink, NtexPayloadHandle};
 pub use state::{FallbackHandle, HttpRoute, ServerHookHandle};
@@ -239,6 +243,21 @@ macro_rules! impl_route_methods {
       let pattern = if norm.as_str() == "/" { "/:name".to_owned() } else { format!("{}/:name", norm.as_str()) };
       let opts = RouteOptions::new().with_body_limit(crate::BodyLimit::Bytes(registry.max_token_bytes()));
       self.$reg($($cp,)? "ALL", pattern, crate::server::server_island_handler(registry), opts)
+    }
+    #[cfg(feature = "ssr")]
+    pub fn mount_server_actions(&self, $($ca: $ct,)? registry: cordis_ssr::ActionRegistry) -> RouteRes {
+      self.mount_server_actions_at($($cp,)? cordis_ssr::DEFAULT_SERVER_ACTION_BASE_PATH, registry)
+    }
+    #[cfg(feature = "ssr")]
+    pub fn mount_server_actions_at(&self, $($ca: $ct,)? base_path: impl AsRef<str>, registry: cordis_ssr::ActionRegistry) -> RouteRes {
+      self.mount_server_actions_with_options($($cp,)? base_path, registry, crate::server::ServerActionOptions::default())
+    }
+    #[cfg(feature = "ssr")]
+    pub fn mount_server_actions_with_options(&self, $($ca: $ct,)? base_path: impl AsRef<str>, registry: cordis_ssr::ActionRegistry, options: crate::server::ServerActionOptions) -> RouteRes {
+      let norm = RoutePath::new(base_path.as_ref());
+      let pattern = if norm.as_str() == "/" { "/:name".to_owned() } else { format!("{}/:name", norm.as_str()) };
+      let opts = RouteOptions::new().with_body_limit(crate::BodyLimit::Bytes(registry.max_body_bytes()));
+      self.$reg($($cp,)? "ALL", pattern, crate::server::server_action_handler_with_options(registry, options), opts)
     }
     pub fn register_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
       self.register_typed_wasm_route($($cp,)? m, p, Arc::new(move |env| {

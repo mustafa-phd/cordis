@@ -10,6 +10,7 @@ macro_rules! on_request {
 pub mod acl;
 #[cfg(feature = "cors")]
 pub mod cors;
+pub mod csrf;
 pub mod etag;
 #[cfg(feature = "forwarded")]
 pub mod forwarded;

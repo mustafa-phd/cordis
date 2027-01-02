@@ -886,3 +886,89 @@ fn bench_streaming_trailers_and_static() {
     ctx.fiber().dispose().await.unwrap();
   });
 }
+
+#[test]
+#[ignore]
+fn bench_private_cookies_and_root_cache() {
+  use cordis_server::cookie::{decrypt_cookie_value, encrypt_cookie_value};
+
+  let ring = CookieKeyRing::new(CookieKey::from_bytes([0x5Au8; 32]));
+  let encrypted = encrypt_cookie_value("session_id", "tok_0123456789abcdef_payload_data", &ring).unwrap();
+
+  bench("cookie_private_encrypt", 100_000, || {
+    black_box(encrypt_cookie_value(black_box("session_id"), black_box("tok_0123456789abcdef_payload_data"), black_box(&ring)).unwrap());
+  });
+  bench("cookie_private_decrypt", 100_000, || {
+    black_box(decrypt_cookie_value(black_box("session_id"), black_box(&encrypted), black_box(&ring)).unwrap());
+  });
+  let private_ring = cordis_server::PrivateCookieKeyRing::from_key_ring(&ring);
+  bench("cookie_private_ring_encrypt", 100_000, || {
+    black_box(private_ring.encrypt(black_box("session_id"), black_box("tok_0123456789abcdef_payload_data")).unwrap());
+  });
+  bench("cookie_private_ring_decrypt", 100_000, || {
+    black_box(private_ring.decrypt(black_box("session_id"), black_box(&encrypted)).unwrap());
+  });
+
+  #[cfg(feature = "static-files")]
+  {
+    use cordis_fs::{Fs, LocalFs};
+    use cordis_server::SendFileOptions;
+    use std::sync::{Arc, Barrier};
+
+    let dir = common_temp_dir::TempDir::new("root-cache-conc-bench");
+    dir.write_file("4k.bin", vec![b'b'; 4 * 1024]);
+    let root = dir.path().to_string_lossy().into_owned();
+
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+
+    let fs_send = fs.clone();
+    let root_send = root;
+    srv
+      .on(&ctx, "GET", "/send/*path", move |req, res| {
+        let fs_send = fs_send.clone();
+        let root_send = root_send.clone();
+        async move {
+          let rel = req.param("path").unwrap_or("").to_owned();
+          let opts = SendFileOptions::new().with_root(root_send);
+          res.send_file(&req, &fs_send, &rel, &opts).await?;
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let workers = 4usize;
+    let iters_per_worker = 1_500usize;
+    let total = workers * iters_per_worker;
+    let mut samples = [0.0f64; 5];
+    for slot in &mut samples {
+      let barrier = Arc::new(Barrier::new(workers + 1));
+      let mut handles = Vec::with_capacity(workers);
+      for _ in 0..workers {
+        let s = srv.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+          let wrt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+          for _ in 0..50 {
+            black_box(wrt.block_on(s.inject(Request::get("/send/4k.bin"))).status);
+          }
+          b.wait();
+          for _ in 0..iters_per_worker {
+            black_box(wrt.block_on(s.inject(black_box(Request::get("/send/4k.bin")))).status);
+          }
+        }));
+      }
+      barrier.wait();
+      let t0 = Instant::now();
+      for h in handles {
+        h.join().unwrap();
+      }
+      *slot = t0.elapsed().as_secs_f64() * 1e9 / total as f64;
+    }
+    samples.sort_by(f64::total_cmp);
+    let med = samples[samples.len() / 2];
+    println!("send_file_rooted_4k_4w                   {med:>6.1} ns/op  ({:.0} req/s, median of 5 x {total})", 1e9 / med);
+  }
+}

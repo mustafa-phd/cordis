@@ -1029,3 +1029,152 @@ fn perf_bench_cordis_ssr_import_map() {
     black_box(total);
   });
 }
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_suspense_list_and_server_islands() {
+  use cordis_ssr::{RevealOrder, ServerIslandKey, ServerIslandKeyRing, ServerIslandRegistry, decrypt_server_island_payload_at, encrypt_server_island_props, server_island, suspense_list};
+  use std::future::Future;
+  use std::pin::Pin;
+  use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+  };
+  use std::task::{Context, Poll, Waker};
+
+  struct Gate {
+    ready: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+  }
+  impl Gate {
+    fn new() -> Arc<Self> {
+      Arc::new(Self { ready: AtomicBool::new(false), waker: Mutex::new(None) })
+    }
+    fn open(&self) {
+      self.ready.store(true, Ordering::Release);
+      if let Some(w) = self.waker.lock().expect("waker").take() {
+        w.wake();
+      }
+    }
+  }
+  struct GateFut(Arc<Gate>, usize);
+  impl Future for GateFut {
+    type Output = Html;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      if self.0.ready.load(Ordering::Acquire) {
+        return Poll::Ready(h("div").text(format!("item-{}", self.1)));
+      }
+      *self.0.waker.lock().expect("waker") = Some(cx.waker().clone());
+      if self.0.ready.load(Ordering::Acquire) { Poll::Ready(h("div").text(format!("item-{}", self.1))) } else { Poll::Pending }
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let ooo_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_streaming_mode(StreamingMode::OutOfOrder);
+
+  for (label, order, count, iters) in [
+    ("suspense_list_forwards_128_rev", RevealOrder::Forwards, 128usize, 200u32),
+    ("suspense_list_backwards_128_fwd", RevealOrder::Backwards, 128usize, 200u32),
+    ("suspense_list_together_128", RevealOrder::Together, 128usize, 200u32),
+  ] {
+    bench(label, iters, || {
+      let gates: Vec<Arc<Gate>> = (0..count).map(|_| Gate::new()).collect();
+      let items: Vec<Html> = gates.iter().enumerate().map(|(i, g)| suspense(h("span").text("..."), GateFut(Arc::clone(g), i))).collect();
+      let page = document("en", h("head").child(charset("utf-8")).child(title("SL")), h("body").child(suspense_list(order, None, items)));
+      let opts = ooo_opts.clone();
+      let total = rt.block_on(async move {
+        let driver = tokio::spawn(async move {
+          tokio::task::yield_now().await;
+          if matches!(order, RevealOrder::Backwards) {
+            for g in gates {
+              g.open();
+            }
+          } else {
+            for g in gates.into_iter().rev() {
+              g.open();
+            }
+          }
+        });
+        let mut s = render_stream_with_options(page, opts);
+        let mut bytes = 0usize;
+        while let Some(c) = s.next().await {
+          bytes += c.expect("chunk").len();
+        }
+        driver.await.expect("driver");
+        bytes
+      });
+      black_box(total);
+    });
+  }
+
+  bench("suspense_list_nested_8x16", 200, || {
+    let mut all_gates = Vec::with_capacity(128);
+    let groups: Vec<Html> = (0..8)
+      .map(|g_idx| {
+        let items: Vec<Html> = (0..16)
+          .map(|i| {
+            let g = Gate::new();
+            all_gates.push(Arc::clone(&g));
+            suspense(h("span").text("..."), GateFut(g, g_idx * 16 + i))
+          })
+          .collect();
+        suspense_list(if g_idx % 2 == 0 { RevealOrder::Backwards } else { RevealOrder::Together }, None, items)
+      })
+      .collect();
+    let page = document("en", h("head").child(charset("utf-8")).child(title("Nested SL")), h("body").child(suspense_list(RevealOrder::Forwards, None, groups)));
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async move {
+      let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        for g in all_gates.into_iter().rev() {
+          g.open();
+        }
+      });
+      let mut s = render_stream_with_options(page, opts);
+      let mut bytes = 0usize;
+      while let Some(c) = s.next().await {
+        bytes += c.expect("chunk").len();
+      }
+      driver.await.expect("driver");
+      bytes
+    });
+    black_box(total);
+  });
+
+  // Server Island AEAD benchmarks
+  let key = ServerIslandKey::from_bytes([0x42u8; 32]);
+  let ring = ServerIslandKeyRing::new(key.clone());
+  let cipher_ring = cordis_ssr::ServerIslandCipherRing::from_key_ring(&ring);
+  let props: Vec<u8> = (0u8..128).collect();
+  let token = encrypt_server_island_props(&key, "user_profile_card", &props).expect("encrypt");
+
+  bench("server_island_encrypt_128b", 100_000, || {
+    black_box(encrypt_server_island_props(black_box(&key), black_box("user_profile_card"), black_box(&props)).expect("enc"));
+  });
+  bench("server_island_decrypt_128b", 100_000, || {
+    black_box(decrypt_server_island_payload_at(black_box(&ring), black_box("user_profile_card"), black_box(&token), 65536, 1_700_000_000).expect("dec"));
+  });
+  bench("server_island_cipher_ring_encrypt_128b", 100_000, || {
+    black_box(cipher_ring.encrypt_props(black_box("user_profile_card"), black_box(&props)).expect("enc"));
+  });
+  bench("server_island_cipher_ring_decrypt_128b", 100_000, || {
+    black_box(cipher_ring.decrypt_payload_at(black_box("user_profile_card"), black_box(&token), 65536, 1_700_000_000).expect("dec"));
+  });
+
+  let island_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_server_island_keys(ring.clone());
+  bench("server_island_render_16_islands", 5_000, || {
+    let nodes: Vec<Html> = (0..16).map(|i| server_island(format!("widget_{i}"), props.clone(), h("div").text("loading"))).collect();
+    let page = document("en", h("head").child(charset("utf-8")).child(title("SI")), h("body").children(nodes));
+    let html = rt.block_on(render_to_string_with_options(page, &island_opts)).expect("render");
+    black_box(html.len());
+  });
+
+  let mut reg = ServerIslandRegistry::new().with_keys(ring);
+  reg.register::<Vec<u8>, _, _>("user_profile_card", |p, _meta| async move { Ok(h("div").text(format!("len={}", p.len()))) }).expect("reg");
+  let postcard_props = postcard::to_allocvec(&props).expect("postcard");
+  let postcard_tok = encrypt_server_island_props(&key, "user_profile_card", &postcard_props).expect("enc");
+  bench("server_island_registry_render", 20_000, || {
+    let out = rt.block_on(reg.render("user_profile_card", Some(&postcard_tok))).expect("render");
+    black_box(out.html.len());
+  });
+}

@@ -701,6 +701,7 @@ pub struct RenderOptions {
   pub import_map: Option<String>,
   pub identifier_prefix: Option<String>,
   pub server_island_keys: Option<SymmetricKeyRing>,
+  pub server_island_ciphers: Option<Arc<crate::server_island::ServerIslandCipherRing>>,
   pub server_island_base_path: Option<String>,
   pub server_island_ttl: Option<Duration>,
 }
@@ -736,6 +737,7 @@ impl Default for RenderOptions {
       import_map: None,
       identifier_prefix: None,
       server_island_keys: None,
+      server_island_ciphers: None,
       server_island_base_path: None,
       server_island_ttl: Some(crate::server_island::DEFAULT_SERVER_ISLAND_TTL),
     }
@@ -817,13 +819,28 @@ impl RenderOptions {
     with_abort_signal: abort_signal: AbortSignal,
     with_bootstrap_script_content: bootstrap_script_content: impl Into<String>,
     with_identifier_prefix: identifier_prefix: impl Into<String>,
-    with_server_island_keys: server_island_keys: impl Into<SymmetricKeyRing>,
     with_server_island_base_path: server_island_base_path: impl Into<String>,
     with_server_island_ttl: server_island_ttl: Duration,
   );
-  pub fn with_server_island_key(mut self, key: SymmetricKey) -> Self {
-    self.server_island_keys = Some(SymmetricKeyRing::new(key));
+  pub fn with_server_island_keys(mut self, keys: impl Into<SymmetricKeyRing>) -> Self {
+    let ring = keys.into();
+    self.server_island_ciphers = Some(Arc::new(crate::server_island::ServerIslandCipherRing::from_key_ring(&ring)));
+    self.server_island_keys = Some(ring);
     self
+  }
+  pub fn with_server_island_key(mut self, key: SymmetricKey) -> Self {
+    let ring = SymmetricKeyRing::new(key);
+    self.server_island_ciphers = Some(Arc::new(crate::server_island::ServerIslandCipherRing::from_key_ring(&ring)));
+    self.server_island_keys = Some(ring);
+    self
+  }
+  #[inline]
+  pub(crate) fn server_island_cipher_ring(&self) -> Option<Arc<crate::server_island::ServerIslandCipherRing>> {
+    match (&self.server_island_keys, &self.server_island_ciphers) {
+      (Some(ring), Some(ciphers)) if ciphers.matches_primary(ring.primary()) => Some(Arc::clone(ciphers)),
+      (Some(ring), _) => Some(Arc::new(crate::server_island::ServerIslandCipherRing::from_key_ring(ring))),
+      (None, _) => None,
+    }
   }
   #[cfg(feature = "json")]
   pub fn with_import_map(mut self, v: impl Into<String>) -> Self {

@@ -190,11 +190,27 @@ struct EarlyHintsSlot {
   generation: u64,
   transport: EarlyHintsTransport,
 }
+enum EarlyHintsReply {
+  Async(oneshot::Sender<Res<bool>>),
+  Sync(std::sync::mpsc::SyncSender<Res<bool>>),
+}
+impl EarlyHintsReply {
+  fn send(self, res: Res<bool>) {
+    match self {
+      Self::Async(tx) => {
+        let _ = tx.send(res);
+      }
+      Self::Sync(tx) => {
+        let _ = tx.send(res);
+      }
+    }
+  }
+}
 struct EarlyHintsCmd {
   slot: usize,
   generation: u64,
   headers: Headers,
-  reply: oneshot::Sender<Res<bool>>,
+  reply: EarlyHintsReply,
 }
 struct EarlyHintsBridge {
   cmd_tx: mpsc::Sender<EarlyHintsCmd>,
@@ -217,7 +233,7 @@ impl EarlyHintsSlab {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<EarlyHintsCmd>(EARLY_HINTS_BRIDGE_CAPACITY);
     ntex::rt::spawn(async move {
       while let Some(cmd) = cmd_rx.recv().await {
-        let _ = cmd.reply.send(flush_early_hints_local(cmd.slot, cmd.generation, &cmd.headers));
+        cmd.reply.send(flush_early_hints_local(cmd.slot, cmd.generation, &cmd.headers));
       }
     });
     let bridge = Arc::new(EarlyHintsBridge { cmd_tx });
@@ -287,6 +303,34 @@ enum EarlyHintsSinkInner {
   Unsupported,
 }
 pub(in crate::runtime) struct EarlyHintsSink(EarlyHintsSinkInner);
+/// Detects whether the current thread is actively polling an async task on a Tokio or ntex
+/// worker (as opposed to a `spawn_blocking` thread or plain OS thread) without panicking.
+fn is_inside_async_worker() -> bool {
+  if ntex::rt::System::try_current().is_some() {
+    return true;
+  }
+  if tokio::runtime::Handle::try_current().is_err() {
+    return false;
+  }
+  let mut cx = Context::from_waker(std::task::Waker::noop());
+  let Poll::Ready(_restore) = tokio::task::coop::poll_proceed(&mut cx) else {
+    return true;
+  };
+  let mut constrained = !tokio::task::coop::has_budget_remaining();
+  if !constrained {
+    for _ in 0..128 {
+      match tokio::task::coop::poll_proceed(&mut cx) {
+        Poll::Pending => {
+          constrained = true;
+          break;
+        }
+        Poll::Ready(g) => g.made_progress(),
+      }
+    }
+  }
+  constrained
+}
+
 impl EarlyHintsSink {
   pub(in crate::runtime) fn flush(&self, headers: &Headers) -> Res<bool> {
     match &self.0 {
@@ -295,17 +339,15 @@ impl EarlyHintsSink {
         if current_thread_id() == *owner {
           flush_early_hints_local(*slot, *generation, headers)
         } else {
-          if let Ok(handle) = tokio::runtime::Handle::try_current()
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.block_on(std::future::ready(())))).is_err()
-          {
-            return Err(ServerError::internal("cannot synchronously flush early hints off-owner on an async runtime worker; use write_early_hints_async"));
+          if is_inside_async_worker() {
+            return Err(ServerError::internal("cannot synchronously flush early hints off-owner on an async worker; use write_early_hints_async"));
           }
-          let (reply, rx) = oneshot::channel();
-          bridge.cmd_tx.try_send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply }).map_err(|e| match e {
+          let (reply, rx) = std::sync::mpsc::sync_channel(1);
+          bridge.cmd_tx.try_send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply: EarlyHintsReply::Sync(reply) }).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => ServerError::internal("early hints bridge queue full"),
             mpsc::error::TrySendError::Closed(_) => ServerError::internal("early hints worker unavailable"),
           })?;
-          rx.blocking_recv().map_err(|_| ServerError::internal("early hints worker unavailable"))?
+          rx.recv().map_err(|_| ServerError::internal("early hints worker unavailable"))?
         }
       }
     }
@@ -319,7 +361,11 @@ impl EarlyHintsSink {
           flush_early_hints_local(*slot, *generation, headers)
         } else {
           let (reply, rx) = oneshot::channel();
-          bridge.cmd_tx.send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply }).await.map_err(|_| ServerError::internal("early hints worker unavailable"))?;
+          bridge
+            .cmd_tx
+            .send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply: EarlyHintsReply::Async(reply) })
+            .await
+            .map_err(|_| ServerError::internal("early hints worker unavailable"))?;
           rx.await.map_err(|_| ServerError::internal("early hints worker unavailable"))?
         }
       }

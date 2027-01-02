@@ -11,6 +11,8 @@ mod render_and_streaming;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod render_equivalence;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod server_actions;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod server_islands;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod suspense_list;
