@@ -119,21 +119,14 @@ impl JobRecord {
     }
   }
   pub(super) fn defer_evict_if_inflight(&self) -> bool {
-    match &self.body {
-      JobBody::Repeat(rb) => {
-        let counter = self.state.allow_all_active();
-        if counter.load(Ordering::Acquire) > 0 {
-          self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-          return counter.load(Ordering::SeqCst) > 0;
-        }
-        if (rb.active_cancel.is_some() || self.state.overlap_policy() == OverlapPolicy::BufferAll) && self.state.has_flag(FLAG_RUNNING) {
-          self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-          return true;
-        }
-        false
+    let counter = self.state.allow_all_active();
+    if counter.load(Ordering::Acquire) > 0 {
+      self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+      if counter.load(Ordering::SeqCst) > 0 {
+        return true;
       }
-      JobBody::After(..) => false,
     }
+    self.state.has_flag(FLAG_RUNNING) && self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst) & FLAG_RUNNING != 0
   }
   fn plan_repeat_body(&mut self, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
     let JobBody::Repeat(rb) = &mut self.body else { return None };
