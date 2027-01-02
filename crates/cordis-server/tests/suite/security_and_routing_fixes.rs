@@ -744,3 +744,84 @@ async fn forwarded_first_falls_back_to_x_forwarded_when_forwarded_has_no_trusted
   assert_eq!(body_text(r_only.body), "127.0.0.1|http|internal.local|");
   dispose(&ctx_only).await;
 }
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn route_cors_preflight_never_borrows_unrelated_method_or_host_restricted_policy() {
+  let (ctx, srv) = start_default().await;
+  let cors_cfg = CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), ..CorsConfig::default() };
+
+  // Path /items: CORS-enabled GET route + non-CORS DELETE and POST routes.
+  let cors_get = srv.group(&ctx, "").with_cors(cors_cfg.clone()).unwrap();
+  cors_get
+    .get_async("/items", |_req, res| async move {
+      res.text("items");
+      Ok(())
+    })
+    .unwrap();
+  text_route(&srv, &ctx, "DELETE", "/items", "deleted");
+  text_route(&srv, &ctx, "POST", "/items", "created");
+
+  // Valid GET and HEAD preflights are approved by the CORS GET route.
+  for method in ["GET", "HEAD"] {
+    let ok = send(&srv, TestRequest::options("/items").header("origin", "https://app.example").header("access-control-request-method", method)).await;
+    assert_eq!(ok.status, 204, "expected 204 for {method} preflight");
+    assert_eq!(ok.header("access-control-allow-origin").as_deref(), Some("https://app.example"), "expected ACAO for {method} preflight");
+    assert!(ok.header("access-control-allow-methods").is_some(), "expected ACAM for {method} preflight");
+  }
+
+  // Non-CORS DELETE and POST preflights MUST NOT borrow the CORS GET route's policy.
+  for method in ["DELETE", "POST"] {
+    let rej = send(&srv, TestRequest::options("/items").header("origin", "https://app.example").header("access-control-request-method", method)).await;
+    assert_eq!(rej.header("access-control-allow-origin"), None, "{method} preflight must not leak ACAO from GET route");
+    assert_eq!(rej.header("access-control-allow-methods"), None, "{method} preflight must not leak ACAM from GET route");
+  }
+
+  // Plain OPTIONS without Access-Control-Request-Method must not borrow CORS headers.
+  let plain = send(&srv, TestRequest::options("/items").header("origin", "https://app.example")).await;
+  assert_eq!(plain.header("access-control-allow-origin"), None);
+  assert_eq!(plain.header("access-control-allow-methods"), None);
+
+  // Path /scoped: CORS-enabled GET route (any host) + host-restricted CORS DELETE route (admin.example only).
+  #[cfg(feature = "acl")]
+  {
+    cors_get
+      .get_async("/scoped", |_req, res| async move {
+        res.text("scoped-get");
+        Ok(())
+      })
+      .unwrap();
+    let admin_cors = srv.group(&ctx, "").with_cors(cors_cfg).unwrap();
+    admin_cors
+      .register_http_with_hooks(
+        "DELETE",
+        "/scoped",
+        Arc::new(|_req, res, _next| {
+          Box::pin(async move {
+            res.text("scoped-delete");
+            Ok(None)
+          })
+        }),
+        RouteOptions::new().with_allowed_hosts(cordis_server::acl::AllowedHosts::List(vec!["admin.example".into()])),
+        cordis_server::RouteHooks::new(),
+      )
+      .unwrap();
+
+    // Disallowed host for DELETE must NOT borrow the CORS GET route's policy.
+    let denied_del = send(&srv, TestRequest::options("/scoped").header("host", "public.example").header("origin", "https://app.example").header("access-control-request-method", "DELETE")).await;
+    assert_eq!(denied_del.header("access-control-allow-origin"), None, "host-restricted DELETE preflight must not borrow GET CORS");
+    assert_eq!(denied_del.header("access-control-allow-methods"), None, "host-restricted DELETE preflight must not leak ACAM");
+
+    // Allowed host for DELETE succeeds.
+    let allowed_del = send(&srv, TestRequest::options("/scoped").header("host", "admin.example").header("origin", "https://app.example").header("access-control-request-method", "DELETE")).await;
+    assert_eq!(allowed_del.status, 204);
+    assert_eq!(allowed_del.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+
+    // GET preflight on public.example still succeeds.
+    let allowed_get = send(&srv, TestRequest::options("/scoped").header("host", "public.example").header("origin", "https://app.example").header("access-control-request-method", "GET")).await;
+    assert_eq!(allowed_get.status, 204);
+    assert_eq!(allowed_get.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+  }
+
+  dispose(&ctx).await;
+}

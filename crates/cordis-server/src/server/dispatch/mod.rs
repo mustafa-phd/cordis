@@ -100,26 +100,15 @@ fn has_route_cors(state: &ServerState) -> bool {
 
 #[cfg(feature = "cors")]
 async fn try_route_cors_preflight(state: &ServerState, req: &Request, res: &Response, has_event_check: bool, candidates: &[RouteCandidate<'_>]) -> Res<bool> {
-  let req_method = req.headers().get_ntex_first(&header::ACCESS_CONTROL_REQUEST_METHOD).map(str::trim).filter(|m| !m.is_empty());
-  let mut fallback = None;
-  let mut selected = None;
-  for (_, entry, params) in candidates {
-    let Some(ref mw) = entry.preflight_cors else { continue };
-    if route_denied(state, req, entry, params.as_ref(), has_event_check) {
-      continue;
-    }
-    if fallback.is_none() {
-      fallback = Some((entry, params.as_ref(), mw));
-    }
-    if let Some(rm) = req_method {
-      let RouteKind::Http { method: ref em } = entry.desc.kind;
-      if em.eq_ignore_ascii_case(rm) || (rm.eq_ignore_ascii_case("HEAD") && em.eq_ignore_ascii_case("GET")) {
-        selected = Some((entry, params.as_ref(), mw));
-        break;
-      }
-    }
-  }
-  let Some((entry, params, mw)) = selected.or(fallback) else {
+  let Some(req_method) = req.headers().get_ntex_first(&header::ACCESS_CONTROL_REQUEST_METHOD).map(str::trim).filter(|m| !m.is_empty()) else {
+    return Ok(false);
+  };
+  let Some((entry, params, mw)) = candidates.iter().find_map(|(_, entry, params)| {
+    let mw = entry.preflight_cors.as_ref()?;
+    let RouteKind::Http { method: ref em } = entry.desc.kind;
+    let matches_method = em.eq_ignore_ascii_case(req_method) || (req_method.eq_ignore_ascii_case("HEAD") && em.eq_ignore_ascii_case("GET")) || em.eq_ignore_ascii_case("ALL") || em == "*";
+    (matches_method && !route_denied(state, req, entry, params.as_ref(), has_event_check)).then_some((entry, params.as_ref(), mw))
+  }) else {
     return Ok(false);
   };
   let req_for_route = if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.cloned(), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()) } else { req.clone() };
@@ -580,6 +569,10 @@ fn finish_unmatched_cold(
     if all_bailed && !res.is_finalized() {
       let other = snap.routes.other_methods_for_path(req.method(), req.path());
       let has_event_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+      #[cfg(feature = "cors")]
+      if is_options && has_route_cors(&state) && !other.is_empty() {
+        bail_if!(try_route_cors_preflight(&state, &req, &res, has_event_check, &other).await?, Ok(None));
+      }
       bail_if!(!other.is_empty() && resolve_other_methods(&state, &req, &res, is_options, has_event_check, other)?, Ok(None));
     }
     ensure!(res.is_finalized() || run_fallbacks(&state, &snap, &req, &res, &mut sub_dl).await?, HttpError::new(404, Some("Not Found")).into());
