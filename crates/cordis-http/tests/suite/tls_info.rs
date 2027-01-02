@@ -260,9 +260,12 @@ mod native_tls_info {
     let leaf_pin_str = format_sha256_pin(&leaf_spki);
     assert_eq!(parse_sha256_pin(&leaf_pin_str).unwrap(), leaf_spki);
     assert_eq!(parse_sha256_pin(&leaf_pin_str.replacen("sha256", "SHA256", 1)).unwrap(), leaf_spki);
-    assert!(parse_sha256_pin("sha1//AAAA").is_err());
-    assert!(parse_sha256_pin("sha256//not-valid-base64!!!").is_err());
-    assert!(parse_sha256_pin("sha256//AAAA").is_err()); // too short (< 32 bytes)
+    let err_scheme = parse_sha256_pin("sha1//AAAA").unwrap_err().to_string();
+    assert!(err_scheme.to_ascii_lowercase().contains("sha256"), "expected sha256 scheme error, got: {err_scheme}");
+    let err_b64 = parse_sha256_pin("sha256//not-valid-base64!!!").unwrap_err().to_string();
+    assert!(err_b64.to_ascii_lowercase().contains("base64") || err_b64.to_ascii_lowercase().contains("pin"), "expected base64 error, got: {err_b64}");
+    let err_len = parse_sha256_pin("sha256//AAAA").unwrap_err().to_string();
+    assert!(err_len.contains("32") || err_len.to_ascii_lowercase().contains("length") || err_len.to_ascii_lowercase().contains("byte"), "expected length error, got: {err_len}");
 
     let base_tls = test_tls_config();
     let pinned_spki_tls = base_tls.clone().with_spki_pin(&leaf_pin_str).unwrap();
@@ -303,15 +306,18 @@ mod native_tls_info {
 
     // 4. Wrong SPKI pin fails handshake.
     let (_c4, h4) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_spki_pin_bytes(wrong_pin)));
-    assert!(h4.get(&url).send().await.is_err(), "wrong SPKI pin must fail TLS handshake");
+    let err4 = h4.get(&url).send().await.expect_err("wrong SPKI pin must fail TLS handshake").to_string();
+    assert!(err4.to_ascii_lowercase().contains("tls") || err4.to_ascii_lowercase().contains("pin") || err4.to_ascii_lowercase().contains("cert"), "unexpected SPKI pin error: {err4}");
 
     // 5. Wrong leaf cert pin fails handshake.
     let (_c5, h5) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_leaf_cert_pin_bytes(wrong_pin)));
-    assert!(h5.get(&url).send().await.is_err(), "wrong leaf cert pin must fail TLS handshake");
+    let err5 = h5.get(&url).send().await.expect_err("wrong leaf cert pin must fail TLS handshake").to_string();
+    assert!(err5.to_ascii_lowercase().contains("tls") || err5.to_ascii_lowercase().contains("pin") || err5.to_ascii_lowercase().contains("cert"), "unexpected leaf pin error: {err5}");
 
     // 6. CA SPKI pin fails under default TlsPinScope::Leaf, succeeds under TlsPinScope::Chain.
     let (_c6, h6) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_spki_pin_bytes(ca_spki)));
-    assert!(h6.get(&url).send().await.is_err(), "CA SPKI pin must fail under TlsPinScope::Leaf");
+    let err6 = h6.get(&url).send().await.expect_err("CA SPKI pin must fail under TlsPinScope::Leaf").to_string();
+    assert!(err6.to_ascii_lowercase().contains("tls") || err6.to_ascii_lowercase().contains("pin") || err6.to_ascii_lowercase().contains("cert"), "unexpected CA Leaf pin error: {err6}");
 
     let (_c7, h7) = single_worker_http(HttpConfig::default().tls(pinned_chain_tls));
     assert_eq!(h7.get(&url).send().await.unwrap().text().await.unwrap(), "pinned-ok");

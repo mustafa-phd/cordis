@@ -533,14 +533,20 @@ macro_rules! attach_connector {
     }
   }};
 }
+pub(super) struct ClientTrailerHooks {
+  pub(super) registry: TrailerRegistry,
+  pub(super) req_trailers: Option<PendingReqTrailers>,
+  pub(super) on_informational: Option<InformationalHook>,
+  pub(super) upgrade_io: Option<UpgradeIoSlot>,
+  pub(super) capture_trailers: bool,
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy,
-  trailers: (TrailerRegistry, Option<PendingReqTrailers>, Option<InformationalHook>, Option<UpgradeIoSlot>, bool), tls_info_store: Option<TlsInfoStore>,
+  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy, trailers: ClientTrailerHooks, tls_info_store: Option<TlsInfoStore>,
 ) -> Client {
   #[cfg(not(feature = "tls"))]
   let _ = (tls, with_tls, tls_info_store);
-  let (registry, req_trailers, on_info, upgrade_io, capture_trailers) = trailers;
+  let ClientTrailerHooks { registry, req_trailers, on_informational: on_info, upgrade_io, capture_trailers } = trailers;
   let b = attach_connector!(
     Client::builder(),
     connector,

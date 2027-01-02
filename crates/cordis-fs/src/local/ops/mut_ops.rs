@@ -234,6 +234,11 @@ fn access_leaf_unix(parent_dir: &CapDir, leaf: &OsStr, is_dir: bool, mode: crate
   }
 }
 
+#[cfg(not(unix))]
+fn check_access_mode(readonly: bool, mode: crate::AccessMode, url: &Url) -> FsResult<()> {
+  if mode.wants_write() && readonly { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+}
+
 fn check_dir_fd_access(dir: &CapDir, meta: &cap_std::fs::Metadata, confined: bool, mode: crate::AccessMode, url: &Url) -> FsResult<()> {
   #[cfg(unix)]
   {
@@ -243,7 +248,7 @@ fn check_dir_fd_access(dir: &CapDir, meta: &cap_std::fs::Metadata, confined: boo
   #[cfg(not(unix))]
   {
     let _ = (dir, confined);
-    if mode.wants_write() && meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+    check_access_mode(meta.permissions().readonly(), mode, url)
   }
 }
 
@@ -255,8 +260,14 @@ fn check_leaf_access(parent_dir: &CapDir, leaf: &OsStr, meta: &cap_std::fs::Meta
   #[cfg(not(unix))]
   {
     let _ = (parent_dir, leaf);
-    if mode.wants_write() && meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+    check_access_mode(meta.permissions().readonly(), mode, url)
   }
+}
+
+fn check_access_root(dir: &CapDir, trail: bool, mode: crate::AccessMode, url: &Url, op: Op) -> FsResult<()> {
+  let meta = dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?;
+  ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
+  check_dir_fd_access(dir, &meta, true, mode, url)
 }
 
 pub(in crate::local) fn access_sync(path: &Path, trail: bool, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, mode: crate::AccessMode) -> FsResult<()> {
@@ -279,9 +290,7 @@ pub(in crate::local) fn access_sync(path: &Path, trail: bool, root: Option<&Path
     {
       if mode.wants_write() {
         let meta = target.run_io(true, trail, url, op, false, |tg| tg.meta(true))?;
-        if meta.permissions().readonly() {
-          return Err(fserr(FsErrorCode::PermissionDenied, url, "read-only"));
-        }
+        check_access_mode(meta.permissions().readonly(), mode, url)?;
       }
       return Ok(());
     }
@@ -289,9 +298,7 @@ pub(in crate::local) fn access_sync(path: &Path, trail: bool, root: Option<&Path
   let rel_is_empty = clean_rel(rp, path, url)?.as_os_str().is_empty();
   let target = Target::open(path, Some(rp), cache, url, op, false, true)?;
   if target.is_root {
-    let meta = target.handle.dir_metadata().map_err(|e| err_for(true, e, url, op))?;
-    ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
-    return check_dir_fd_access(&target.handle, &meta, true, mode, url);
+    return check_access_root(&target.handle, trail, mode, url, op);
   }
   if rel_is_empty {
     let leaf = target.rel.as_os_str();
@@ -306,9 +313,7 @@ pub(in crate::local) fn access_sync(path: &Path, trail: bool, root: Option<&Path
   };
   let resolved = resolve_rel_in_dir(&target.handle, rp, &canon_root, &target.rel, trail, url, false)?;
   if resolved.rel.as_os_str().is_empty() {
-    let meta = target.handle.dir_metadata().map_err(|e| err_for(true, e, url, op))?;
-    ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
-    return check_dir_fd_access(&target.handle, &meta, true, mode, url);
+    return check_access_root(&target.handle, trail, mode, url, op);
   }
   let Some(meta) = resolved.meta else {
     return Err(fserr(FsErrorCode::NotFound, url, "not found"));

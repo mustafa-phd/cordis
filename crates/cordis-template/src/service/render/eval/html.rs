@@ -155,7 +155,7 @@ pub(super) fn write_str_ctx<const FAST: bool>(s: &str, out: &mut HtmlOut<'_>, ct
 }
 
 #[inline(always)]
-pub(super) fn push_maybe_quoted(buf: &mut String, s: &str, quote: bool) {
+fn push_maybe_quoted(buf: &mut String, s: &str, quote: bool) {
   if quote {
     buf.push('"');
   }

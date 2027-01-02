@@ -1,5 +1,5 @@
 use super::{
-  AttrCollector, DeferredErrPayload, PendingOutcome, StreamCore, apply_doc_splices, assemble_with_root_attrs, attrs_empty,
+  AttrCollector, DeferredErrPayload, PendingOutcome, RootAttrAssemblyOpts, StreamCore, apply_doc_splices, assemble_with_root_attrs, attrs_empty,
   blocking::walk_sync,
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
@@ -482,7 +482,7 @@ impl InOrderMode {
     let import_map = None;
     let tail_extra = tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref());
     let (mut chunk, ok) = if has_content {
-      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, (import_map, true, tail_extra, max_bytes))?;
+      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, RootAttrAssemblyOpts { import_map, saw_raw: true, extra: tail_extra, max_output_bytes: max_bytes })?;
       #[cfg(feature = "json")]
       if import_map.is_some() {
         core.import_map_emitted = true;

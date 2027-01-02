@@ -1553,13 +1553,18 @@ async fn run_wasm_explicit_manifest_ignores_adjacent_corrupt_oversized_or_symlin
 
   // Tampering .wasm.sig must lose profile promotion trust under --allow-unsigned-wasm.
   wr(dir.path().join("big.wasm.sig"), b"\x00corrupt-sig");
-  let big_untrusted = run_wasm_command_with_io(
+  let big_untrusted_err = run_wasm_command_with_io(
     &RunWasmOptions { wasm_path: ps(&big_path), wasm_manifest: Some(ps(&big_man_path)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: true, ..Default::default() },
     None,
     None,
   )
-  .await;
-  assert!(big_untrusted.is_err(), "tampered .wasm.sig must not retain Standard profile trust");
+  .await
+  .expect_err("tampered .wasm.sig must not retain Standard profile trust");
+  let err_lower = big_untrusted_err.to_ascii_lowercase();
+  assert!(
+    err_lower.contains("memory") || err_lower.contains("limit") || err_lower.contains("signature") || err_lower.contains("integrity") || err_lower.contains("trust") || err_lower.contains("profile"),
+    "unexpected tampered-sig error: {big_untrusted_err}"
+  );
 }
 
 #[tokio::test]

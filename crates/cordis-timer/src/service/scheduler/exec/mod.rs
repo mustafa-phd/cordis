@@ -345,14 +345,13 @@ fn register_job(
           None,
         ));
       }
-      let (driver_gen, should_notify, ev, misfired) = if let Some(target) = after_target {
+      let super::shard::SlotPlanOutcome { driver_gen, should_notify, evicted: ev, misfired } = if let Some(target) = after_target {
         inner.schedule_after_or_evict(&shard, slot, now, now_ms, target)
       } else {
         let next = inner.get_slot_mut(slot).map_or(NextSchedule::None, |j| {
           if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.with_opts(|o| o.initial_delay).flatten()) } else { NextSchedule::None }
         });
-        let (dg, notify, ev) = inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true);
-        (dg, notify, ev, None)
+        super::shard::SlotPlanOutcome::from_repeat(inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true))
       };
       ev.is_none().then(|| by_name_guard.as_mut().zip(name_arc).map(|(bn, key)| bn.insert(key, state.id)));
       pending_evicted.extend(ev);
@@ -518,44 +517,68 @@ fn pending_rearm_delay(state: &JobState, rem: Duration, now_ms: i64) -> Option<D
   (!rem.is_zero()).then_some(rem).or_else(|| state.with_opts(|o| o.start_at_ms).flatten().filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)))
 }
 
-pub(super) fn prepare_after_dispatch_slot(
-  inner: &mut ShardInner, shard: &Shard, slot: usize, now: Instant, now_ms: i64, is_manual_trigger: bool,
-) -> (Option<OneshotDispatch>, bool, Option<EvictedJob>, Option<MisfireNotice>) {
-  let Some(job) = inner.get_slot_mut(slot) else { return (None, false, None, None) };
-  ret_if!(is_manual_trigger && check_cancelled_or_disposed(&job.state, &job.ctx), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), None));
-  ret_if!(job.state.has_flag(FLAG_RUNNING), (None, false, None, None));
-  ret_if!(job.state.has_reached_max_runs(), (job.state.set_removal_reason(TimerRemovalReason::MaxRuns), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None)).1);
+pub(in crate::service::scheduler) struct DispatchSlotPrep<D, R> {
+  pub(in crate::service::scheduler) dispatch: Option<D>,
+  pub(in crate::service::scheduler) running: R,
+  pub(in crate::service::scheduler) evicted: Option<EvictedJob>,
+  pub(in crate::service::scheduler) misfired: Option<MisfireNotice>,
+}
+
+impl<D, R> DispatchSlotPrep<D, R> {
+  #[inline]
+  pub(in crate::service::scheduler) const fn empty(running: R) -> Self {
+    Self { dispatch: None, running, evicted: None, misfired: None }
+  }
+  #[inline]
+  pub(in crate::service::scheduler) const fn evicted_only(running: R, evicted: Option<EvictedJob>, misfired: Option<MisfireNotice>) -> Self {
+    Self { dispatch: None, running, evicted, misfired }
+  }
+}
+
+pub(super) fn prepare_after_dispatch_slot(inner: &mut ShardInner, shard: &Shard, slot: usize, now: Instant, now_ms: i64, is_manual_trigger: bool) -> DispatchSlotPrep<OneshotDispatch, bool> {
+  let Some(job) = inner.get_slot_mut(slot) else { return DispatchSlotPrep::empty(false) };
+  ret_if!(is_manual_trigger && check_cancelled_or_disposed(&job.state, &job.ctx), DispatchSlotPrep::evicted_only(false, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), None));
+  ret_if!(job.state.has_flag(FLAG_RUNNING), DispatchSlotPrep::empty(false));
+  ret_if!(
+    job.state.has_reached_max_runs(),
+    (job.state.set_removal_reason(TimerRemovalReason::MaxRuns), DispatchSlotPrep::evicted_only(false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None)).1
+  );
   if !is_manual_trigger {
     if let Some(d) = pending_rearm_delay(&job.state, if job.rec_flags & REC_FLAG_SAVED_REM != 0 { Duration::ZERO } else { job.remaining_delay }, now_ms) {
       inner.rearm_slot_delay(slot, now, d);
-      return (None, false, None, None);
+      return DispatchSlotPrep::empty(false);
     }
-    ret_if!(!job.state.is_within_end_at(now_ms), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None));
+    ret_if!(!job.state.is_within_end_at(now_ms), DispatchSlotPrep::evicted_only(false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None));
     if let JobBody::After(_, Some(target_ms)) = &job.body
       && let Some(rem_ms) = Some(load_ts(&job.state.next_run_ms).unwrap_or(*target_ms).saturating_sub(now_ms)).filter(|&r| r > 0)
     {
       inner.rearm_slot_delay(slot, now, Duration::from_millis(rem_ms as u64));
-      return (None, false, None, None);
+      return DispatchSlotPrep::empty(false);
     }
     if let Some(cal) = job.state.exclusion_calendar_arc()
       && cal.is_excluded_ms(now_ms)
     {
       let target = if matches!(job.body, JobBody::After(_, Some(_))) { Err(now_ms) } else { Ok(Duration::ZERO) };
-      let (_, _, ev, misfired) = inner.schedule_after_or_evict(shard, slot, now, now_ms, target);
-      return (None, false, ev, misfired);
+      let out = inner.schedule_after_or_evict(shard, slot, now, now_ms, target);
+      return DispatchSlotPrep::evicted_only(false, out.evicted, out.misfired);
     }
     job.remaining_delay = Duration::ZERO;
     job.rec_flags = 0;
   }
-  let JobBody::After(task_slot, _) = &mut job.body else { return (None, false, None, None) };
-  let Some(task) = task_slot.take() else { return (None, false, None, None) };
+  let JobBody::After(task_slot, _) = &mut job.body else { return DispatchSlotPrep::empty(false) };
+  let Some(task) = task_slot.take() else { return DispatchSlotPrep::empty(false) };
   let scheduled_ms = if is_manual_trigger { now_ms } else { load_ts(&job.state.next_run_ms).unwrap_or(now_ms) };
   job.state.set_next_run_ms(None);
   let newly_running = job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0;
   let (state, ctx) = (Arc::clone(&job.state), job.ctx.clone());
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
   let timeout_deadline = state.with_opts(|o| o.run_timeout).flatten().and_then(|d| now.checked_add(d));
-  (Some(OneshotDispatch { state, ctx, scheduled_ms, fire_time_ms: now_ms, is_manual_trigger, task, timeout_deadline }), newly_running, None, None)
+  DispatchSlotPrep {
+    dispatch: Some(OneshotDispatch { state, ctx, scheduled_ms, fire_time_ms: now_ms, is_manual_trigger, task, timeout_deadline }),
+    running: newly_running,
+    evicted: None,
+    misfired: None,
+  }
 }
 
 #[derive(Clone, Copy)]

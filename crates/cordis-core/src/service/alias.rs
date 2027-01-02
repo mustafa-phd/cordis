@@ -109,16 +109,7 @@ impl ServiceRegistryInner {
   }
   fn remove_from_table(&self, binding: &ServiceBinding) -> bool {
     let si = self.shard_idx(binding.name_hash, binding.realm);
-    let old = {
-      let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
-      cur.get(&binding.name, binding.realm).and_then(|cell| {
-        let e = cell.load_full().filter(|e| e.binding.id == binding.id)?;
-        let ot = e.typed_key.and_then(|t| self.remove_type_slot(si, t, binding.realm, binding.id));
-        let oe = cell.swap(None);
-        Some((oe, ot))
-      })
-    };
-    old.is_some()
+    self.clear_slot(si, &binding.name, binding.realm, |e| e.binding.id == binding.id, |e| e.typed_key.and_then(|t| self.remove_type_slot(si, t, binding.realm, binding.id))).is_some()
   }
   #[inline]
   pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {

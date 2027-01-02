@@ -2931,7 +2931,7 @@ fn yaml_dump_quotes_document_end_marker_and_dot_graph_escapes_backslashes() {
 #[cfg(feature = "builder")]
 #[test]
 fn run_command_bounded_sync_handles_duration_max_without_overflow() {
-  let mut cmd = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+  let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
   if cfg!(windows) {
     cmd.args(["/C", "echo ok"]);
   } else {
@@ -3451,12 +3451,12 @@ async fn include_partial_commit_rollback_restores_base_second_overlay_and_syncs_
   // 3. Rollback-failure digest sync: if restoring cordis.yml itself fails, in-memory base_digest is updated to actual disk digest so subsequent operations do not fail with Conflict.
   struct FailNthRenameFs {
     inner: MemoryFs,
-    counts: Mutex<std::collections::HashMap<String, usize>>,
+    counts: Mutex<HashMap<String, usize>>,
     fail_on: Vec<(String, usize)>,
   }
   impl FailNthRenameFs {
     fn new(fail_on: Vec<(&str, usize)>) -> Self {
-      Self { inner: MemoryFs::new(), counts: Mutex::new(std::collections::HashMap::new()), fail_on: fail_on.into_iter().map(|(s, n)| (s.to_owned(), n)).collect() }
+      Self { inner: MemoryFs::new(), counts: Mutex::new(HashMap::new()), fail_on: fail_on.into_iter().map(|(s, n)| (s.to_owned(), n)).collect() }
     }
   }
   impl FsProvider for FailNthRenameFs {
@@ -3623,7 +3623,7 @@ patches:
               tagName: fromInsert
 "#,
   );
-  let seen = Arc::new(std::sync::Mutex::new(Vec::<ConfigValue>::new()));
+  let seen = Arc::new(Mutex::new(Vec::<ConfigValue>::new()));
   let seen_c = Arc::clone(&seen);
   let comps = ComponentMap::new();
   comps.register(

@@ -339,6 +339,39 @@ impl OciClient {
     Err(format!("OCI {method} `{url}` exceeded maximum redirect limit ({MAX_OCI_REDIRECT_HOPS})"))
   }
 
+  async fn exchange_bearer_token(&self, realm: &str, service: Option<&str>, scope: Option<&str>, login_server: Option<&str>) -> Result<String, String> {
+    let mut token_url = Url::parse(realm).map_err(|e| format!("invalid Bearer realm `{realm}`: {e}"))?;
+    self.validate_realm_url(&token_url)?;
+    {
+      let mut qp = token_url.query_pairs_mut();
+      if let Some(svc) = service {
+        qp.append_pair("service", svc);
+      }
+      if let Some(sc) = scope {
+        qp.append_pair("scope", sc);
+      }
+    }
+    let trusted = self.is_trusted_auth_realm(&token_url);
+    if !trusted && let Some(server) = login_server {
+      // Never fall back to anonymous token exchange during login: credentials must be transmitted
+      // to a trusted auth realm and accepted.
+      return Err(format!("OCI login to `{server}` refused untrusted Bearer auth realm `{realm}`"));
+    }
+    let token_auth = if trusted { self.basic_auth_header().or_else(|| self.static_token.as_ref().map(|tok| format!("Bearer {tok}"))) } else { None };
+    let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, token_auth.as_deref()).await?;
+    if !tok_resp.is_success() {
+      let label = if login_server.is_some() { "OCI login token exchange" } else { "OCI token exchange" };
+      return Err(format!("{label} at `{realm}` failed with HTTP {}", tok_resp.status));
+    }
+    let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
+    let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
+    tok_json
+      .token
+      .filter(|t| !t.trim().is_empty())
+      .or_else(|| tok_json.access_token.filter(|t| !t.trim().is_empty()))
+      .ok_or_else(|| "OCI token response missing non-empty `token` / `access_token`".to_owned())
+  }
+
   async fn send_authed(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<RequestBody>, max_bytes: usize) -> Result<HttpResponse, String> {
     let (auth, used_bearer) = self.current_auth_header().await;
     let resp = self.send_once(method, url, headers, body.clone(), max_bytes, auth.as_deref()).await?;
@@ -360,29 +393,7 @@ impl OciClient {
         {
           Some(format!("Bearer {}", current.token))
         } else {
-          let mut token_url = Url::parse(&realm).map_err(|e| format!("invalid Bearer realm `{realm}`: {e}"))?;
-          self.validate_realm_url(&token_url)?;
-          {
-            let mut qp = token_url.query_pairs_mut();
-            if let Some(svc) = service.as_deref() {
-              qp.append_pair("service", svc);
-            }
-            if let Some(sc) = scope.as_deref() {
-              qp.append_pair("scope", sc);
-            }
-          }
-          let token_auth = if self.is_trusted_auth_realm(&token_url) { self.basic_auth_header().or_else(|| self.static_token.as_ref().map(|tok| format!("Bearer {tok}"))) } else { None };
-          let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, token_auth.as_deref()).await?;
-          if !tok_resp.is_success() {
-            return Err(format!("OCI token exchange at `{realm}` failed with HTTP {}", tok_resp.status));
-          }
-          let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
-          let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
-          let token = tok_json
-            .token
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| tok_json.access_token.filter(|t| !t.trim().is_empty()))
-            .ok_or_else(|| "OCI token response missing non-empty `token` / `access_token`".to_owned())?;
+          let token = self.exchange_bearer_token(&realm, service.as_deref(), scope.as_deref(), None).await?;
           let new_cached = CachedBearer { token: token.clone(), realm, service, scope };
           let mut cache = self.cached_bearer.write().await;
           let keep_existing = cache.as_ref().is_some_and(|existing| {
@@ -428,34 +439,7 @@ impl OciClient {
     let Some(AuthChallenge::Bearer { realm, service, scope }) = parse_www_authenticate(www) else {
       return Err(format!("OCI login to `{server}` failed with HTTP 401"));
     };
-    let mut token_url = Url::parse(&realm).map_err(|e| format!("invalid Bearer realm `{realm}`: {e}"))?;
-    self.validate_realm_url(&token_url)?;
-    {
-      let mut qp = token_url.query_pairs_mut();
-      if let Some(svc) = service.as_deref() {
-        qp.append_pair("service", svc);
-      }
-      if let Some(sc) = scope.as_deref() {
-        qp.append_pair("scope", sc);
-      }
-    }
-    // Never fall back to anonymous token exchange during login: credentials must be transmitted
-    // to a trusted auth realm and accepted.
-    if !self.is_trusted_auth_realm(&token_url) {
-      return Err(format!("OCI login to `{server}` refused untrusted Bearer auth realm `{realm}`"));
-    }
-    let token_auth = if let Some(basic) = self.basic_auth_header() { Some(basic) } else { self.static_token.as_ref().map(|tok| format!("Bearer {tok}")) };
-    let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, token_auth.as_deref()).await?;
-    if !tok_resp.is_success() {
-      return Err(format!("OCI login token exchange at `{realm}` failed with HTTP {}", tok_resp.status));
-    }
-    let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
-    let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
-    let token = tok_json
-      .token
-      .filter(|t| !t.trim().is_empty())
-      .or_else(|| tok_json.access_token.filter(|t| !t.trim().is_empty()))
-      .ok_or_else(|| "OCI token response missing non-empty `token` / `access_token`".to_owned())?;
+    let token = self.exchange_bearer_token(&realm, service.as_deref(), scope.as_deref(), Some(server)).await?;
     let retry_auth = format!("Bearer {token}");
     let retry_resp = self.send_once("GET", &url, &[], None, 64 * 1024, Some(&retry_auth)).await?;
     if !retry_resp.is_success() {

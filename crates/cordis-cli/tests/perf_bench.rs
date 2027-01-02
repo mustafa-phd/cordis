@@ -197,9 +197,8 @@ fn run_perf_benchmarks() {
     ConfigValue::Array(items) => items.clone(),
     _ => panic!("expected array"),
   };
-  let overlay_items = match parse_yaml(&make_overlay_yaml()).value {
-    ConfigValue::Array(items) => items,
-    _ => panic!("expected overlay array"),
+  let ConfigValue::Array(overlay_items) = parse_yaml(&make_overlay_yaml()).value else {
+    panic!("expected overlay array");
   };
   bench("yaml_overlay_and_patch", 5_000, || {
     let patches = overlay_layers_to_patches(black_box(&base_items), &[black_box(overlay_items.as_slice())]);

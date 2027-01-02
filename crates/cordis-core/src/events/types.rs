@@ -1,5 +1,5 @@
 use super::{
-  async_dispatch::{PollStep, finish_agg},
+  async_dispatch::PollStep,
   bus::EventBus,
   store::HookEntry,
   wildcard::{WildcardKey, parse_wildcard_pattern},
@@ -529,7 +529,7 @@ impl DispatchReport {
     if let Some(err) = &self.inner_error {
       errs.push(err.clone());
     }
-    finish_agg(&self.event.clone(), self, errs)
+    if errs.is_empty() { Ok(self) } else { Err(AggregateError::new(&self.event, errs)) }
   }
 }
 

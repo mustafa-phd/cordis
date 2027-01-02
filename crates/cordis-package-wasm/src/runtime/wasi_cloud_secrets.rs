@@ -51,15 +51,15 @@ fn map_secrets_err(err: SecretsError) -> secrets_wit::store::SecretsError {
 }
 
 type SecretHandleResult = Result<Resource<WasiSecretHandle>, secrets_wit::store::SecretsError>;
-type FetchSecretFuture<'a> = Box<dyn std::future::Future<Output = wasmtime::Result<(SecretHandleResult,)>> + Send + 'a>;
+type FetchSecretFuture<'a> = Box<dyn Future<Output = wasmtime::Result<(SecretHandleResult,)>> + Send + 'a>;
 
-fn fetch_secret<'a>(mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, key: WasmStr, field: Option<WasmStr>) -> FetchSecretFuture<'a> {
+fn fetch_secret<'a>(mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, key: &WasmStr, field: Option<&WasmStr>) -> FetchSecretFuture<'a> {
   use secrets_wit::store::SecretsError as WitErr;
   charge_async!(store, metric, WitErr::Io);
-  let key_str = try_res_async!(try_trap_async!(lift_bounded_str(&store, &key, "secret key")).map_err(WitErr::Io));
+  let key_str = try_res_async!(try_trap_async!(lift_bounded_str(&store, key, "secret key")).map_err(WitErr::Io));
   let field_str = match field {
     Some(f) => {
-      let lifted = try_res_async!(try_trap_async!(lift_bounded_str(&store, &f, "secret field")).map_err(WitErr::Io));
+      let lifted = try_res_async!(try_trap_async!(lift_bounded_str(&store, f, "secret field")).map_err(WitErr::Io));
       let total = key_str.len().saturating_add(lifted.len());
       try_res_async!(check_payload_len(store.data(), "secret key and field", total).map_err(WitErr::Io));
       Some(lifted)
@@ -94,8 +94,8 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   {
     let mut inst = linker.instance("wasmcloud:secrets/store@0.1.0-draft")?;
     inst.resource("secret", ResourceType::host::<WasiSecretHandle>(), drop_cloud_resource::<WasiSecretHandle>)?;
-    inst.func_wrap_async("get", |store, (key,): (WasmStr,)| fetch_secret(store, "wasmcloud:secrets/store@0.1.0-draft.get", key, None))?;
-    inst.func_wrap_async("get-opaque", |store, (key, field): (WasmStr, Option<WasmStr>)| fetch_secret(store, "wasmcloud:secrets/store@0.1.0-draft.get-opaque", key, field))?;
+    inst.func_wrap_async("get", |store, (key,): (WasmStr,)| fetch_secret(store, "wasmcloud:secrets/store@0.1.0-draft.get", &key, None))?;
+    inst.func_wrap_async("get-opaque", |store, (key, field): (WasmStr, Option<WasmStr>)| fetch_secret(store, "wasmcloud:secrets/store@0.1.0-draft.get-opaque", &key, field.as_ref()))?;
   }
   {
     let mut inst = linker.instance("wasmcloud:secrets/reveal@0.1.0-draft")?;

@@ -1,7 +1,8 @@
 use crate::cli::RunWasmOptions;
 use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, load_kv_store_snapshot, resolve_host_wasi_preopened_dirs};
 use crate::wasm_host::{
-  ManifestCheckMode, load_cli_wasm_dependencies, load_confined_sidecar_manifest, load_manifest_wasm_dependencies, load_wasm_manifest_file, read_confined_provenance_async, verify_wasm_bundle_envelope,
+  ManifestCheckMode, load_cli_wasm_dependencies, load_confined_sidecar_manifest, load_manifest_wasm_dependencies, load_wasm_manifest_file, read_confined_provenance_async,
+  read_confined_tuf_bundle_async, verify_wasm_bundle_envelope,
 };
 use cordis_core::{Context, Fiber, FiberOptions};
 use cordis_fs::resolve_relative_path;
@@ -438,6 +439,9 @@ async fn run_wasm_command_resolved(
         compile_opts.envelope = Some(bundle.envelope);
         if loader.provenance_policy().is_some() {
           compile_opts.provenance = read_confined_provenance_async(wasm_path.clone(), None).await?;
+        }
+        if loader.tuf_policy().is_some() {
+          compile_opts.tuf_metadata = read_confined_tuf_bundle_async(wasm_path.clone()).await?;
         }
         let source_name = manifest
           .as_ref()

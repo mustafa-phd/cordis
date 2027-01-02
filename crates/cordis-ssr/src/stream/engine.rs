@@ -1,7 +1,7 @@
 #[cfg(feature = "json")]
 use super::resolve_import_map;
 use super::{
-  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted,
+  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, RootAttrAssemblyOpts, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted,
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
   require_script_nonce, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
@@ -582,7 +582,8 @@ impl StreamEngine {
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 })
       + (if has_deferred && !has_island { open.len() + runtime_len(false, true) + 9 } else { 0 })
       + tail_scripts_extra(has_island, boot, nonce);
-    let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, (import_map, budget.saw_raw, extra, core.opts.max_output_bytes))?;
+    let (mut init, _) =
+      assemble_with_root_attrs(shell, head_html, body, &root_attrs, RootAttrAssemblyOpts { import_map, saw_raw: budget.saw_raw, extra, max_output_bytes: core.opts.max_output_bytes })?;
     #[cfg(feature = "json")]
     if import_map.is_some() {
       core.import_map_emitted = true;

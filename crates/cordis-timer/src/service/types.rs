@@ -24,7 +24,7 @@ pub const DEFAULT_MISFIRE_THRESHOLD: Duration = Duration::ZERO;
 pub const DEFAULT_PRIORITY: i32 = 0;
 
 /// Request parameters for deterministic historical schedule backfill via [`TimerHandle::backfill`] or [`TimerService::backfill_by_name`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillRequest {
   /// Inclusive start of the historical replay window in UTC epoch milliseconds.
   pub start_at_ms: i64,

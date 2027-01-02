@@ -7,7 +7,7 @@ use cordis_cli::{
   run_key_passwd_with_passphrases, run_key_public_key_with_passphrase, run_keygen, run_keygen_with_passphrase, run_sign_ledger_with_key, run_sign_wasm_with_key, run_trust, run_trust_add,
   run_trust_apply, run_trust_init, run_trust_inspect, run_trust_revoke, run_trust_rotate, run_verify_ledger, run_verify_wasm, show_command_help,
 };
-use cordis_integrity::{IntegrityLedger, KeyRoles, MlDsa65Keypair, TrustStore, blake3_hash};
+use cordis_integrity::{IntegrityLedger, KeyRoles, MlDsa65Keypair, PostcardCodec as _, TrustStore, blake3_hash};
 #[cfg(feature = "builder")]
 use std::path::Path;
 
@@ -1303,12 +1303,136 @@ fn trust_cli_delegations_inspect_add_remove_clear_and_signed_updates() {
   assert_eq!((insp_v3.version, insp_v3.delegations.len()), (3, 0));
 
   // 6. Both --path and --hash-prefix rejected at parse time.
-  assert!(
+  assert_err_contains(
     parse_args(
       &["trust".into(), "delegate-add".into(), ps(&store_path), "--name".into(), "bad".into(), "--key-id".into(), kid_hex, "--path".into(), "a*".into(), "--hash-prefix".into(), "ff".into()],
       WorkerConfig::default(),
-    )
-    .is_err()
+    ),
+    "cannot use",
   );
   assert!(show_command_help("trust delegate-add").unwrap().contains("--path"));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by trust_store_sigkill_mid_atomic_write_recovers_cleanly"]
+fn trust_store_sigkill_worker() {
+  use std::io::Write as _;
+
+  let Ok(store_path) = std::env::var("CORDIS_CLI_TRUST_SIGKILL_STORE") else { return };
+  let Ok(root_sk) = std::env::var("CORDIS_CLI_TRUST_SIGKILL_ROOT_SK") else { return };
+  let Ok(work_dir) = std::env::var("CORDIS_CLI_TRUST_SIGKILL_DIR") else { return };
+  let start: u64 = std::env::var("CORDIS_CLI_TRUST_SIGKILL_START").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+  let max_count: u64 = std::env::var("CORDIS_CLI_TRUST_SIGKILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(2_000);
+  let work_dir = std::path::PathBuf::from(work_dir);
+  let mut stdout = std::io::stdout().lock();
+
+  for step in start..max_count {
+    let pk_path = work_dir.join(format!("k-{step}.pk"));
+    let kp = MlDsa65Keypair::generate().unwrap();
+    std::fs::write(&pk_path, kp.public_key().to_postcard().unwrap()).unwrap();
+    let out = run_trust_add(&TrustAddOptions {
+      store_path: store_path.clone(),
+      public_key_path: ps(&pk_path),
+      role: Some("wasm-plugin".into()),
+      not_before: None,
+      key_expires_at: None,
+      signer_name: None,
+      root_key_path: Some(root_sk.clone()),
+      key_env: None,
+      password_stdin: false,
+      expires_at: None,
+      out_path: None,
+      json: false,
+    })
+    .unwrap();
+    writeln!(stdout, "PROGRESS:{}", out.version).unwrap();
+    stdout.flush().unwrap();
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_store_sigkill_mid_atomic_write_recovers_cleanly() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command, Stdio};
+
+  let dir = TestProject::new("trust-store-sigkill");
+  let store_path = dir.path().join("prod.trust.postcard");
+  let root_kg = gen_key(&dir, "root", KeygenRole::Root, None, true).unwrap();
+  run_trust_init(&TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root_kg.public_key_path)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: Some("root".into()),
+    force: true,
+    json: false,
+  })
+  .unwrap();
+
+  let exe = std::env::current_exe().unwrap();
+  let mut start = 1u64;
+  for round in 0..2u64 {
+    let kill_after = start + 8;
+    let mut child = Command::new(&exe)
+      .args(["--exact", "trust_and_encrypted_keys_tests::trust_store_sigkill_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_CLI_TRUST_SIGKILL_STORE", &store_path)
+      .env("CORDIS_CLI_TRUST_SIGKILL_ROOT_SK", &root_kg.secret_key_path)
+      .env("CORDIS_CLI_TRUST_SIGKILL_DIR", dir.path())
+      .env("CORDIS_CLI_TRUST_SIGKILL_START", start.to_string())
+      .env("CORDIS_CLI_TRUST_SIGKILL_MAX", (start + 5_000).to_string())
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut last_ver = 0u64;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "round {round}: trust_store SIGKILL worker exited before PROGRESS:{kill_after} (last={last_ver})");
+      if let Some(rest) = line.trim().strip_prefix("PROGRESS:")
+        && let Ok(ver) = rest.parse::<u64>()
+      {
+        last_ver = ver;
+        if ver >= kill_after {
+          break;
+        }
+      }
+    }
+
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "round {round}: expected worker killed by SIGKILL (9), got {status:?}");
+
+    let recovered = cordis_package_wasm::load_trust_store_from_path(&store_path).expect("TrustStore must remain valid after SIGKILL");
+    assert!(recovered.version() >= last_ver, "round {round}: TrustStore version regressed below {last_ver}: {}", recovered.version());
+    assert!(recovered.contains(&root_kg.key_id), "round {round}: root key missing after SIGKILL");
+
+    // Verify a post-recovery atomic write advances cleanly.
+    let next_pk = dir.write_file(&format!("post-{round}.pk"), MlDsa65Keypair::generate().unwrap().public_key().to_postcard().unwrap());
+    let next_out = run_trust_add(&TrustAddOptions {
+      store_path: ps(&store_path),
+      public_key_path: ps(&next_pk),
+      role: Some("wasm-plugin".into()),
+      not_before: None,
+      key_expires_at: None,
+      signer_name: None,
+      root_key_path: Some(ps(&root_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      expires_at: None,
+      out_path: None,
+      json: false,
+    })
+    .unwrap();
+    assert_eq!(next_out.version, recovered.version() + 1);
+    start = next_out.version + 1;
+  }
 }

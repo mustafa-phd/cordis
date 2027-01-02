@@ -654,7 +654,7 @@ async fn async_early_hints_concurrent_cross_thread_rollback_backpressure_and_sla
     .collect();
   let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
   for fut in &mut queued_futs {
-    assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(), "queued flush should wait while worker is parked");
+    assert!(Future::poll(fut.as_mut(), &mut cx).is_pending(), "queued flush should wait while worker is parked");
   }
   // Channel is now guaranteed 256/256 full: dedicated non-Tokio thread hits immediate bounded backpressure and rolls back.
   let probe_res = captured_items[260].0.clone();

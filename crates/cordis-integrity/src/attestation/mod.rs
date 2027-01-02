@@ -366,7 +366,7 @@ fn verify_typed_attestation_with_payload<P: InTotoPredicate + de::DeserializeOwn
     let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
     (signer_id, payload, stmt)
   } else {
-    let (first_idx, first_signer, payload, pae) = envelope.verify_with_trust_store_for_role_without_path_at(store, required_role, now_unix_secs)?;
+    let dsse::IndexedVerification { index: first_idx, signer: first_signer, payload, pae } = envelope.verify_with_trust_store_for_role_without_path_at(store, required_role, now_unix_secs)?;
     let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
     let derived_path = stmt.find_subject(None)?.name.as_deref();
     let signer_id = match store.resolve_key_for_role_opt_path_at(&first_signer, required_role, derived_path, now_unix_secs) {

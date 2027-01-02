@@ -120,7 +120,7 @@ async fn drive_upgraded_connection(
     }
     io_ref.close();
   };
-  futures_util::future::join(read_loop, write_loop).await;
+  future::join(read_loop, write_loop).await;
 }
 
 #[allow(clippy::too_many_arguments)]

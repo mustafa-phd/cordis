@@ -117,10 +117,10 @@ enum FileReadOutcome {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn map_confinement_io_error(err: std::io::Error) -> Result<FileReadOutcome, HttpError> {
+fn map_confinement_io_error(err: &std::io::Error) -> Result<FileReadOutcome, HttpError> {
   if err.kind() == std::io::ErrorKind::NotFound {
     Ok(FileReadOutcome::NotFound)
-  } else if cordis_integrity::fs_confinement::is_eloop(&err) || matches!(err.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied) {
+  } else if cordis_integrity::fs_confinement::is_eloop(err) || matches!(err.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied) {
     Err(HttpError::policy_denied(format!("file: URL must target a regular file: {err}")))
   } else {
     Err(HttpError::io_error(format!("file: URL I/O error: {err}")))
@@ -158,11 +158,11 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
     };
     let parent_dir = match walk_dirs_nofollow(root_dir, parent_dirs, None) {
       Ok(dir) => dir,
-      Err(e) => return map_confinement_io_error(e),
+      Err(e) => return map_confinement_io_error(&e),
     };
     let file = match open_regular_file_in_dir(&parent_dir, leaf, false) {
       Ok(f) => f,
-      Err(e) => return map_confinement_io_error(e),
+      Err(e) => return map_confinement_io_error(&e),
     };
     if is_head {
       let meta = file.metadata().map_err(|e| HttpError::io_error(format!("file: URL metadata error: {e}")))?;

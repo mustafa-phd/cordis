@@ -1089,9 +1089,9 @@ fn cli_inspect_wasm_component_text_wit_json_manifest_diff_link_check_and_complet
 
   // Auto-discovered postcard sidecar manifest (<wasm>.postcard).
   let auto_wasm_path = dir.write_file("auto.wasm", &cap_wasm);
-  let mut auto_manifest = cordis_package_wasm::WasmPluginManifest::new("auto-plug");
+  let mut auto_manifest = WasmPluginManifest::new("auto-plug");
   auto_manifest.allowed_kv_stores.insert("default".into());
-  let auto_man_bytes = cordis_package_wasm::encode_postcard(&auto_manifest).unwrap();
+  let auto_man_bytes = encode_postcard(&auto_manifest).unwrap();
   let auto_man_path = dir.write_file(&format!("auto.wasm.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT), &auto_man_bytes);
   let auto_res = run_inspect(&InspectOptions { wasm_path: ps(&auto_wasm_path), json: false, wit: false, manifest_path: None, check_link: false }).unwrap();
   assert_eq!(auto_res.manifest_path.as_deref(), Some(auto_man_path.as_path()));

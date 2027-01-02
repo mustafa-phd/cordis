@@ -99,7 +99,7 @@ fn side_allowed(w: &Watcher, filter: Option<&CompiledWatchFilter>, base_url: &Ur
   }
   w.policy().is_none_or(|p| {
     let url = url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, is_dir));
-    p.permits(url, crate::FsPermissionSet::WATCH)
+    p.permits(url, FsPermissionSet::WATCH)
   })
 }
 

@@ -44,12 +44,12 @@ fn parse(args: &[&str]) -> Result<CliAction, CliError> {
 fn scaf(cwd: &Path, args: CreateArgs) -> i32 {
   run_scaffold_with_args(ScaffoldOptions::default(), args, cwd)
 }
-fn scaf_rdr(cwd: &Path, args: CreateArgs, input: &[u8]) -> (i32, u64) {
+fn scaf_rdr(cwd: &Path, args: &CreateArgs, input: &[u8]) -> (i32, u64) {
   let mut cur = Cursor::new(input.to_vec());
-  (run_scaffold_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut cur), cur.position())
+  (run_scaffold_with_args_reader(&ScaffoldOptions::default(), args, cwd, &mut cur), cur.position())
 }
 fn scaf_yes(cwd: &Path, project: &str, tpl: &str) -> i32 {
-  scaf_rdr(cwd, CreateArgs { project: Some(project.into()), template: Some(tpl.into()), yes: true, ..Default::default() }, b"").0
+  scaf_rdr(cwd, &CreateArgs { project: Some(project.into()), template: Some(tpl.into()), yes: true, ..Default::default() }, b"").0
 }
 #[cfg(feature = "builder")]
 fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
@@ -934,9 +934,9 @@ fn embedded_template_contents_and_wit_match_canonical_invariants() {
 #[test]
 fn eof_ancestry_safety_and_symlink_guards() {
   let cwd = TestProject::new("eof-project-name");
-  assert!(scaf_rdr(&cwd, CreateArgs::default(), b"").0 == 1 && std::fs::read_dir(&cwd).unwrap().next().is_none());
+  assert!(scaf_rdr(&cwd, &CreateArgs::default(), b"").0 == 1 && std::fs::read_dir(&cwd).unwrap().next().is_none());
   let cwd2 = TestProject::new("eof-template-picker");
-  assert!(scaf_rdr(&cwd2, CreateArgs { project: Some("demo".into()), ..Default::default() }, b"").0 == 1 && !cwd2.join("demo").exists());
+  assert!(scaf_rdr(&cwd2, &CreateArgs { project: Some("demo".into()), ..Default::default() }, b"").0 == 1 && !cwd2.join("demo").exists());
   let base = TestProject::new("overwrite-ancestry").with_dir("app/nested/child").with_dir("app2");
   let (app, app2, nested, child) = (base.join("app"), base.join("app2"), base.join("app/nested"), base.join("app/nested/child"));
   for (t, label) in [(nested.as_path(), "."), (nested.join("..").as_path(), ".."), (app.as_path(), "app"), (base.path(), "base")] {
@@ -977,18 +977,18 @@ fn ignore_existing_interactive_prompts_conflicts_and_partial_rollback() {
   }
   for (name, input, exp_code, expect_written) in [("dot-cancel", b"1\n" as &[u8], 0, false), ("dot-ignore", b"3\n", 0, true), ("dot-remove", b"2\n", 1, false)] {
     let d = TestProject::new(name).with_file("Cargo.toml", "# keep me\n");
-    let (code, pos) = scaf_rdr(&d, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ..Default::default() }, input);
+    let (code, pos) = scaf_rdr(&d, &CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ..Default::default() }, input);
     assert!(code == exp_code && pos > 0 && rd(d.join("Cargo.toml")) == "# keep me\n" && d.join("src/main.rs").is_file() == expect_written, "{name}");
   }
   let scwd = TestProject::new("interactive-ignore-sibling").with_file("existing-app/Cargo.toml", "# keep me\n").with_file("existing-app/notes.txt", "do not delete");
   let starget = scwd.join("existing-app");
-  assert_eq!(scaf_rdr(&scwd, CreateArgs { project: Some("existing-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"3\n").0, 0);
+  assert_eq!(scaf_rdr(&scwd, &CreateArgs { project: Some("existing-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"3\n").0, 0);
   assert!(rd(starget.join("Cargo.toml")) == "# keep me\n" && rd(starget.join("notes.txt")) == "do not delete" && starget.join("src/main.rs").is_file() && starget.join("cordis.yml").is_file());
   let rcwd = TestProject::new("interactive-ignore-retry").with_file("demo/existing.txt", "safe");
-  assert_eq!(scaf_rdr(&rcwd, CreateArgs { project: Some("demo".into()), template: Some("rust-app".into()), ..Default::default() }, b"9\nignore\n").0, 0);
+  assert_eq!(scaf_rdr(&rcwd, &CreateArgs { project: Some("demo".into()), template: Some("rust-app".into()), ..Default::default() }, b"9\nignore\n").0, 0);
   assert!(rd(rcwd.join("demo/existing.txt")) == "safe" && rcwd.join("demo/Cargo.toml").is_file());
   let ccwd = TestProject::new("interactive-cancel").with_file("cancel-app/keep.txt", "still-here");
-  assert_eq!(scaf_rdr(&ccwd, CreateArgs { project: Some("cancel-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"\n").0, 0);
+  assert_eq!(scaf_rdr(&ccwd, &CreateArgs { project: Some("cancel-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"\n").0, 0);
   assert!(rd(ccwd.join("cancel-app/keep.txt")) == "still-here" && !ccwd.join("cancel-app/Cargo.toml").exists());
   let dcwd = TestProject::new("dry-run-ignore").with_file("existing.txt", "keep");
   assert_eq!(scaf(&dcwd, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), dry_run: true, ignore_existing: true, ..Default::default() }), 0);
@@ -1008,7 +1008,7 @@ fn ignore_existing_interactive_prompts_conflicts_and_partial_rollback() {
     .with_file("keep.txt", "preexisting user file")
     .with_file("src/existing.rs", "// preexisting source\n")
     .with_dir("cordis.yml");
-  assert_eq!(scaf_rdr(&pcwd, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, b"").0, 1);
+  assert_eq!(scaf_rdr(&pcwd, &CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, b"").0, 1);
   assert!(
     !pcwd.join("rust-toolchain.toml").exists()
       && !pcwd.join("src/main.rs").exists()
@@ -2173,8 +2173,8 @@ fn stdin_collision_guards_reject_ambiguous_stdin_flags() {
   assert_err_contains(parse(&["key", "inspect", "-", "--password-stdin"]), "stdin");
 }
 
-fn walk_wit_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
-  fn visit(base: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<String, String>) {
+fn walk_wit_tree(root: &Path) -> BTreeMap<String, String> {
+  fn visit(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
     for entry in std::fs::read_dir(dir).unwrap() {
       let path = entry.unwrap().path();
       if path.is_dir() {
@@ -2185,7 +2185,7 @@ fn walk_wit_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, S
       }
     }
   }
-  let mut out = std::collections::BTreeMap::new();
+  let mut out = BTreeMap::new();
   visit(root, root, &mut out);
   out
 }
@@ -2200,13 +2200,13 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   assert!(disk_cloud.contains_key("deps/cordis-plugin/plugin.wit"), "expected deps/cordis-plugin/plugin.wit in canonical wasi-cloud WIT tree");
   assert!(disk_cloud.contains_key("deps/cordis-sql/sql.wit"), "expected deps/cordis-sql/sql.wit in canonical wasi-cloud WIT tree");
   has_all(&disk_cloud["world.wit"], &["world wasi-cloud-plugin", "include wasi-cloud-sdk;", "import cordis:plugin/host@1.0.0;", "export cordis:plugin/guest@1.0.0;"]);
-  let embedded_cloud: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
+  let embedded_cloud: BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
   assert_eq!(embedded_cloud, disk_cloud, "CANONICAL_WASI_CLOUD_WIT_FILES drifted from disk");
 
   let disk_http = walk_wit_tree(&wit_root.join("wasi-http"));
   assert_eq!(disk_http.len(), 3, "expected 3 canonical wasi-http .wit files on disk");
   assert_eq!(cordis_cli::CANONICAL_WASI_HTTP_WIT_FILES[0].0, "proxy.wit");
-  let embedded_http: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_HTTP_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
+  let embedded_http: BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_HTTP_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
   assert_eq!(embedded_http, disk_http, "CANONICAL_WASI_HTTP_WIT_FILES drifted from disk");
 
   let dir = TestProject::new("wit-disk-parity");
@@ -2222,7 +2222,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
 #[test]
 fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
   use cordis_cli::{CheckOptions, PluginLang, format_unknown_lang_error, run_check};
-  let check_opts = |path: &std::path::Path| CheckOptions { path: ps(path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None };
+  let check_opts = |path: &Path| CheckOptions { path: ps(path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None };
 
   // Invalid --lang rejection at CLI parse and programmatic scaffold levels.
   let bad_parse = parse(&["init", "demo", "--template", "wasm-plugin", "--lang", "pythn"]).unwrap_err().to_string();
@@ -2245,7 +2245,7 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     for req in ["cordis.yml", "wit/cordis-plugin.wit", ".gitignore", "README.md", expected_src] {
       assert!(proj.join(req).is_file(), "lang `{lang}` missing `{req}`");
     }
-    assert_eq!(rd(proj.join("wit/cordis-plugin.wit")), cordis_cli::CANONICAL_CORDIS_PLUGIN_WIT);
+    assert_eq!(rd(proj.join("wit/cordis-plugin.wit")), CANONICAL_CORDIS_PLUGIN_WIT);
 
     let src_text = rd(proj.join(expected_src));
     match lang {
@@ -2294,7 +2294,7 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     assert_eq!(builds[0].toolchain.map(cordis_cli::PluginToolchain::as_str), Some(lang));
     #[cfg(feature = "builder")]
     {
-      let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+      let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &BuildRunOptions::default()).unwrap();
       assert_eq!(resolved.len(), 1);
       assert!(resolved[0].uses_preset_build);
       assert_eq!(resolved[0].toolchain.as_str(), lang);
@@ -2321,7 +2321,7 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     }
     #[cfg(feature = "builder")]
     {
-      let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+      let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &BuildRunOptions::default()).unwrap();
       assert_eq!(resolved.len(), 1);
       assert!(resolved[0].uses_preset_build, "example `{lang}` must use built-in toolchain preset");
       assert!(!resolved[0].uses_default_cargo, "example `{lang}` must not use cargo build");
@@ -2356,11 +2356,11 @@ fn completions_skip_global_flag_values_before_scoped_subcommands() {
 
   // On Unix with bash available, actually execute the generated Bash completion function for scoped subcommands!
   #[cfg(unix)]
-  if std::process::Command::new("bash").arg("--version").output().is_ok_and(|o| o.status.success()) {
+  if Command::new("bash").arg("--version").output().is_ok_and(|o| o.status.success()) {
     let run_bash_complete = |words: &[&str], cword: usize| -> Vec<String> {
       let quoted: Vec<String> = words.iter().map(|w| format!("'{w}'")).collect();
       let script = format!("{bash}\nCOMP_WORDS=({})\nCOMP_CWORD={cword}\n_cordis_completions\nprintf '%s\\n' \"${{COMPREPLY[@]}}\"\n", quoted.join(" "));
-      let out = std::process::Command::new("bash").arg("-c").arg(script).output().expect("run bash completion");
+      let out = Command::new("bash").arg("-c").arg(script).output().expect("run bash completion");
       assert!(out.status.success(), "bash completion failed: {}", String::from_utf8_lossy(&out.stderr));
       String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
     };
@@ -2411,7 +2411,7 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
   let initial_cfg = rd(&cfg_path);
   assert!(initial_cfg.contains("# Cordis configuration for my-app") && initial_cfg.contains("[]"));
 
-  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut Cursor::new("")) };
   let run_add_cli = |cwd: &Path, args: &[&str]| -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(cwd).arg("add").args(args).output().expect("spawn cordis add");
     (out.status.code().unwrap_or(1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
@@ -2538,7 +2538,7 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
 fn cordis_add_wasi_http_server_id_collision_and_yaml_path_quoting_regressions() {
   use cordis_cli::{AddArgs, run_add_with_args_reader};
 
-  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut Cursor::new("")) };
 
   // 1. `cordis add server --template wasi-http` on an empty manifest avoids duplicate `server` ID.
   let ws1 = TestProject::new("cordis-add-server-id-empty");
@@ -2633,7 +2633,7 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
   ));
 
   let dir = TestProject::new("polyglot-all-worlds");
-  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut Cursor::new("")) };
 
   for (lang, expected_src, expected_profile) in [
     ("rust", "src/lib.rs", "standard"),
@@ -2704,7 +2704,7 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
       assert_eq!(builds[0].toolchain.map(cordis_cli::PluginToolchain::as_str), Some(lang));
       #[cfg(feature = "builder")]
       {
-        let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+        let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &BuildRunOptions::default()).unwrap();
         assert_eq!(resolved.len(), 1);
         assert!(resolved[0].uses_preset_build);
         assert_eq!(resolved[0].toolchain.as_str(), lang);
@@ -2831,7 +2831,7 @@ fn wasi_messaging_handler_cli_wit_export_scaffold_and_schema_support() {
   assert_eq!(go_builds[0].toolchain.map(cordis_cli::PluginToolchain::as_str), Some("go"));
   #[cfg(feature = "builder")]
   {
-    let resolved = cordis_cli::resolve_plugin_builds(&go_proj, &go_builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+    let resolved = cordis_cli::resolve_plugin_builds(&go_proj, &go_builds, &BuildRunOptions::default()).unwrap();
     assert_eq!(resolved.len(), 1);
     assert!(resolved[0].uses_preset_build);
     let joined_cmds: String = resolved[0].command_steps.iter().map(|s| s.join(" ")).collect::<Vec<_>>().join("\n");
@@ -2862,7 +2862,7 @@ fn polyglot_examples_resolve_wit_and_wasi_http_scaffolds_follow_lifecycle() {
     assert!(doc.errors.is_empty(), "{ex}: YAML parse errors: {:?}", doc.errors);
     let builds = extract_plugin_builds(&doc.value).unwrap_or_else(|e| panic!("{ex}: extract_plugin_builds failed: {e}"));
     assert_eq!(builds.len(), 1, "{ex}: expected 1 plugin build");
-    let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &cordis_cli::BuildRunOptions::default()).unwrap_or_else(|e| panic!("{ex}: resolve_plugin_builds failed: {e}"));
+    let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &BuildRunOptions::default()).unwrap_or_else(|e| panic!("{ex}: resolve_plugin_builds failed: {e}"));
     assert_eq!(resolved.len(), 1);
     cordis_cli::validate_polyglot_plugin_source(&resolved[0], &resolved[0].command_steps).unwrap_or_else(|e| panic!("{ex}: validate_polyglot_plugin_source failed: {e}"));
     let check_rep = run_check(&cordis_cli::CheckOptions { path: ps(&cfg_path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, None);
@@ -2940,9 +2940,7 @@ fn external_git_template_validation_cli_parsing_and_scaffolding() {
   assert!(parse_args(&sv(&["new", "a", "--subdir", "sub"]), WorkerConfig::default()).is_err());
 
   // 4. End-to-end local Git repository template scaffolding with branch, subdir, placeholder rendering, and binary file preservation.
-  if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
-    return;
-  }
+  assert!(Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()), "git binary must be available to run local Git template scaffolding test");
   let dir = TestProject::new("ext-git-tpl");
   let repo = dir.join("tpl-repo");
   md(&repo);
@@ -3048,7 +3046,7 @@ fn git_template_url_rejects_leading_dash_injection_and_clone_enforces_bounds() {
   let repo = TempDir::new("cordis-git-tpl-bounds");
   wr(repo.path().join("cordis.yml"), "[]\n");
   let run_git = |args: &[&str]| {
-    let st = std::process::Command::new("git").current_dir(repo.path()).args(args).status().expect("git");
+    let st = Command::new("git").current_dir(repo.path()).args(args).status().expect("git");
     assert!(st.success(), "git {args:?} failed");
   };
   run_git(&["init", "-q"]);
@@ -3058,10 +3056,10 @@ fn git_template_url_rejects_leading_dash_injection_and_clone_enforces_bounds() {
   run_git(&["commit", "-q", "-m", "init"]);
 
   let url = format!("file://{}", repo.path().display());
-  let files = fetch_git_template_files_with_bounds(&url, None, None, std::time::Duration::from_secs(30), 64 * 1024).expect("hardened local clone must succeed");
+  let files = fetch_git_template_files_with_bounds(&url, None, None, Duration::from_secs(30), 64 * 1024).expect("hardened local clone must succeed");
   assert!(files.iter().any(|(p, _, _)| p == "cordis.yml"));
 
   // Zero-duration timeout must fail with a timeout error rather than hanging.
-  let err = fetch_git_template_files_with_bounds(&url, None, None, std::time::Duration::ZERO, 64 * 1024).expect_err("zero timeout must fail");
+  let err = fetch_git_template_files_with_bounds(&url, None, None, Duration::ZERO, 64 * 1024).expect_err("zero timeout must fail");
   assert!(err.contains("timed out") || err.contains("git clone"), "unexpected timeout error: {err}");
 }

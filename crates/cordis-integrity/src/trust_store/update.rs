@@ -83,9 +83,8 @@ impl TrustStoreUpdate {
     if key_id == update.key_id {
       return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {key_id}")));
     }
-    let pos = match update.body.additional_signatures.binary_search_by_key(&key_id, |s| s.key_id) {
-      Ok(_) => return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {key_id}"))),
-      Err(pos) => pos,
+    let Err(pos) = update.body.additional_signatures.binary_search_by_key(&key_id, |s| s.key_id) else {
+      return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {key_id}")));
     };
     check_limit(update.body.additional_signatures.len().saturating_add(2), TrustStore::DEFAULT_MAX_ROOT_SIGNATURES, "trust store root signatures")?;
     let digest = Self::signing_payload(update.version, &key_id, &update.body);
@@ -112,9 +111,8 @@ impl TrustStoreUpdate {
       if key_id == update.key_id {
         return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {key_id}")));
       }
-      let pos = match update.body.additional_signatures.binary_search_by_key(&key_id, |s| s.key_id) {
-        Ok(_) => return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {key_id}"))),
-        Err(pos) => pos,
+      let Err(pos) = update.body.additional_signatures.binary_search_by_key(&key_id, |s| s.key_id) else {
+        return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {key_id}")));
       };
       let digest = Self::signing_payload_with_digest(update.version, &key_id, &update.body, &store_digest);
       let signature = sign_digest(sk, &digest, TRUST_STORE_UPDATE_CONTEXT, deterministic)?;

@@ -384,6 +384,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
   }
   mod fn_plugin_err {
     use super::*;
+    #[allow(clippy::needless_pass_by_value)]
     fn fail(cfg: PluginConfig) -> Result<(), String> {
       Err(format!("bad greeting: {}", cfg.greeting))
     }
@@ -873,7 +874,7 @@ fn formatted_logging_helpers_and_macros_coexist_with_str_fns_and_enforce_limits(
   info!("dyn-info={}", id);
   warn!("dyn-warn={}", id,);
   error!("multi={} {}", id, "boom",);
-  cordis_package_sdk::info("root-fn");
+  info("root-fn");
   cordis_package_sdk::info!("root-macro:{id}");
 
   // 2. RPC logger log_fmt, Logger::log_fmt, Logger::log_fmt_with_fields, and rpc_log!.

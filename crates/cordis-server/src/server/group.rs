@@ -156,6 +156,7 @@ impl RouteGroup {
     Self { prefix: join_prefix(&self.prefix, &sub.into()), ..self.clone() }
   }
 
+  #[allow(clippy::needless_pass_by_value)]
   pub fn with_options(mut self, o: RouteOptions) -> Self {
     self.options.merge_overrides(&o);
     self.options.name = None;
@@ -228,6 +229,7 @@ impl RouteGroup {
 
   impl_hook_builders!(hooks);
 
+  #[allow(clippy::needless_pass_by_value)]
   pub fn register_http_with_hooks(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions, rh: RouteHooks) -> RouteRes {
     let (mut opts, mut hooks) = (self.options.clone(), self.hooks.clone());
     opts.merge_overrides(&o);

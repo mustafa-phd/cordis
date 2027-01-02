@@ -436,6 +436,7 @@ impl TimerHandle {
   }
   /// Updates schedule options (exclusion calendar, jitter, overlap policy, end bounds, failure limits, etc.)
   /// in place on this active job without cancelling or recreating it.
+  #[allow(clippy::needless_pass_by_value)]
   pub fn update_options(&self, update: JobOptionsUpdate) -> Result<(), ScheduleError> {
     let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
     s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.update_options(None, s.id, &update, false).map(|_| ())

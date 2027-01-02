@@ -51,7 +51,19 @@ fn is_valid_sri_integrity(s: &str) -> bool {
 }
 #[cfg(feature = "json")]
 fn is_valid_json_object(s: &str) -> bool {
-  serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).is_ok()
+  struct JsonObjectCheck;
+  impl<'de> serde::de::Visitor<'de> for JsonObjectCheck {
+    type Value = ();
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("a JSON object")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+      while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+      Ok(())
+    }
+  }
+  let mut de = serde_json::Deserializer::from_str(s);
+  serde::Deserializer::deserialize_map(&mut de, JsonObjectCheck).is_ok() && de.end().is_ok()
 }
 pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
@@ -388,13 +400,18 @@ pub(super) fn write_root_attr_tpls(id: u64, user_prefix: &str, attrs: &[AttrColl
     budget.check_bytes(out.len());
   }
 }
-pub(super) fn assemble_with_root_attrs(
-  shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], opts: (ImportMapSpec<'_>, bool, usize, Option<usize>),
-) -> Result<(String, [bool; 2]), SsrError> {
+#[derive(Clone, Copy)]
+pub(super) struct RootAttrAssemblyOpts<'a> {
+  pub(super) import_map: ImportMapSpec<'a>,
+  pub(super) saw_raw: bool,
+  pub(super) extra: usize,
+  pub(super) max_output_bytes: Option<usize>,
+}
+pub(super) fn assemble_with_root_attrs(shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], opts: RootAttrAssemblyOpts<'_>) -> Result<(String, [bool; 2]), SsrError> {
   assemble_with_root_attrs_tracked(shell, head_html, body, attrs, opts, &mut ())
 }
 pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
-  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], (import_map, saw_raw, extra, max_output_bytes): (ImportMapSpec<'_>, bool, usize, Option<usize>),
+  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], RootAttrAssemblyOpts { import_map, saw_raw, extra, max_output_bytes }: RootAttrAssemblyOpts<'_>,
   track: &mut T,
 ) -> Result<(String, [bool; 2]), SsrError> {
   let Some(mut p) = pre else { return apply_doc_splices_tracked(body, head_html, attrs, import_map, extra, max_output_bytes, track) };
@@ -539,7 +556,7 @@ pub(super) fn assemble_sync_final(
   let import_map = None;
   let boot = opts.filter(|o| o.has_tail_bootstrap());
   let extra = tail_scripts_extra(has_island, boot, nonce);
-  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, (import_map, saw_raw, extra, max_bytes))?;
+  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, RootAttrAssemblyOpts { import_map, saw_raw, extra, max_output_bytes: max_bytes })?;
   maybe_append_tail_scripts(&mut html, has_island, has_island, boot, nonce, policy, saw_raw)?;
   check_max_bytes(html.len(), max_bytes)?;
   Ok(html)

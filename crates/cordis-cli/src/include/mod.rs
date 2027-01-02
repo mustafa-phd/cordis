@@ -50,7 +50,7 @@ const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const SPEC_SERVICE_NAME: &str = "std:spec";
 const SERVER_SERVICE_NAME: &str = "std:server";
 const HTTP_SERVICE_NAME: &str = "std:http";
-pub(crate) type OciMaterializer = Arc<dyn Fn(Vec<ConfigValue>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<ConfigValue>, String>> + Send>> + Send + Sync>;
+pub(crate) type OciMaterializer = Arc<dyn Fn(Vec<ConfigValue>) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<ConfigValue>, String>> + Send>> + Send + Sync>;
 pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> {
   (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten()
 }

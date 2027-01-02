@@ -577,9 +577,9 @@ fn register_fallback_pair(router: &mut Router, oracle: &mut RefRouter, fallback_
   router.fallback(move |_req: Request| Response::not_found(format!("fb:{id_header}")).header("x-handler-id", id_header.clone()));
 }
 
-fn assert_parity(router: &Router, oracle: &RefRouter, method: Method, raw_target: &str, ctx: &str) {
+fn assert_parity(router: &Router, oracle: &RefRouter, method: &Method, raw_target: &str, ctx: &str) {
   let actual = router.handle(Request::new(method.clone(), raw_target));
-  let expected = oracle.handle(&method, raw_target);
+  let expected = oracle.handle(method, raw_target);
 
   assert_eq!(actual.status, expected.status, "{ctx}: status mismatch for {method} {raw_target:?} (actual={actual:?}, expected={expected:?})");
   assert_eq!(actual.headers.get("x-handler-id").map(str::to_owned), expected.handler_id, "{ctx}: winning handler mismatch for {method} {raw_target:?}");
@@ -704,7 +704,7 @@ fn seeded_flat_router_differential_oracle() {
         gen_request_target(&mut rng, 6, true)
       };
       let ctx = format!("flat seed=0x{seed:016x} probe={probe}");
-      assert_parity(&router, &oracle, method, &target, &ctx);
+      assert_parity(&router, &oracle, &method, &target, &ctx);
     }
   }
 }
@@ -811,7 +811,7 @@ fn seeded_nested_and_merged_router_differential_oracle() {
         gen_request_target(&mut rng, 6, true)
       };
       let ctx = format!("nested seed=0x{seed:016x} probe={probe}");
-      assert_parity(&router, &oracle, method, &target, &ctx);
+      assert_parity(&router, &oracle, &method, &target, &ctx);
     }
   }
 }
@@ -855,7 +855,7 @@ fn seeded_path_normalization_and_encoding_differential_oracle() {
     for (idx, path) in edge_paths.iter().enumerate() {
       let method = rng.choose(&methods).clone();
       let ctx = format!("norm-edge seed=0x{seed:016x} idx={idx}");
-      assert_parity(&router, &oracle, method, path, &ctx);
+      assert_parity(&router, &oracle, &method, path, &ctx);
     }
 
     // Randomized normalization paths.
@@ -880,7 +880,7 @@ fn seeded_path_normalization_and_encoding_differential_oracle() {
       }
       let method = rng.choose(&methods).clone();
       let ctx = format!("norm-rand seed=0x{seed:016x} probe={probe}");
-      assert_parity(&router, &oracle, method, &raw, &ctx);
+      assert_parity(&router, &oracle, &method, &raw, &ctx);
     }
   }
 }
@@ -935,7 +935,7 @@ fn seeded_multi_wildcard_match_cache_stress_differential_oracle() {
       }
       let method = rng.choose(&methods).clone();
       let ctx = format!("multi-wild seed=0x{seed:016x} probe={probe}");
-      assert_parity(&router, &oracle, method, &path, &ctx);
+      assert_parity(&router, &oracle, &method, &path, &ctx);
     }
   }
 }

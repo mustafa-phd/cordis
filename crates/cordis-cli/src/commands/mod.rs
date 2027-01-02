@@ -175,8 +175,8 @@ pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraph
   collect_plugins(value, &mut es);
   let (mut seen, mut nodes, mut edges) = (FxHashSet::with_capacity_and_hasher(es.len() + 1, Default::default()), Vec::with_capacity(es.len() + 1), Vec::with_capacity(es.len()));
   _ = (seen.insert("root"), nodes.push("root".to_owned()));
-  for (id, name, _, _) in es.into_iter().filter(|e| !e.3) {
-    let l = id.unwrap_or(name);
+  for p in es.into_iter().filter(|e| !e.disabled) {
+    let l = p.id.unwrap_or(p.name);
     _ = (seen.insert(l).then(|| nodes.push(l.to_owned())), edges.push(("root".to_owned(), l.to_owned())));
   }
   DependencyGraphSnapshot { nodes, edges }
@@ -191,9 +191,19 @@ fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
     other => other.clone(),
   }
 }
-fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) {
+struct CollectedPlugin<'a> {
+  id: Option<&'a str>,
+  name: &'a str,
+  decl: &'a ConfigValue,
+  disabled: bool,
+}
+fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<CollectedPlugin<'a>>) {
   _ = crate::wasm_host::walk_config_objects(v, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| {
-    es.get("name").and_then(ConfigValue::as_str).filter(|&n| n != GROUP_NAME).into_iter().for_each(|n| out.push((es.get("id").and_then(ConfigValue::as_str), n, decl, disabled)));
+    es.get("name")
+      .and_then(ConfigValue::as_str)
+      .filter(|&n| n != GROUP_NAME)
+      .into_iter()
+      .for_each(|name| out.push(CollectedPlugin { id: es.get("id").and_then(ConfigValue::as_str), name, decl, disabled }));
     Ok::<(), std::convert::Infallible>(())
   });
 }
@@ -245,7 +255,7 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
       check_config_value(&val, &ps, &mut diags);
       let mut es = Vec::new();
       collect_plugins(&val, &mut es);
-      es.into_iter().filter(|(_, n, _, d)| !d && is_wasm_path(n)).map(|(_, n, _, _)| String::from(n)).collect()
+      es.into_iter().filter(|p| !p.disabled && is_wasm_path(p.name)).map(|p| String::from(p.name)).collect()
     }
     Err((true, _)) => return missing_report(diags),
     Err((false, e)) => (diags.push(fdiag("config_error", &ps, e)), Vec::new()).1,
@@ -296,7 +306,7 @@ enum DeclCheckEvent<'a> {
 fn validate_decl_plugins(value: &ConfigValue, mut on_event: impl FnMut(DeclCheckEvent<'_>)) {
   let mut entries = Vec::new();
   collect_plugins(value, &mut entries);
-  for (id, name, decl, disabled) in entries {
+  for CollectedPlugin { id, name, decl, disabled } in entries {
     if disabled {
       on_event(DeclCheckEvent::Disabled(name));
     } else if !name.starts_with("@cordisjs/") {

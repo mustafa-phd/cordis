@@ -204,6 +204,31 @@ impl InMemorySqlBackend {
   fn lock_err() -> cordis_package_wasm::SqlError {
     cordis_package_wasm::SqlError::Connection("in-memory sql store lock poisoned".to_owned())
   }
+  fn validate_overlay_limits(&self, st: &SqlTablesState, overlay: &SqlOverlay) -> Result<usize, cordis_package_wasm::SqlError> {
+    let new_table_count = st.tables.len().saturating_add_signed(overlay.table_delta);
+    let new_total_rows = st.total_rows.saturating_add_signed(overlay.row_delta);
+    if new_table_count > self.limits.max_tables {
+      return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
+    }
+    if new_total_rows > self.limits.max_total_rows {
+      return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
+    }
+    Ok(new_total_rows)
+  }
+  fn apply_overlay(st: &mut SqlTablesState, overlay: SqlOverlay, new_total_rows: usize) {
+    for (key, entry) in overlay.touched {
+      match entry {
+        Some(table) => {
+          st.tables.insert(key, table);
+        }
+        None => {
+          st.tables.remove(&key);
+        }
+      }
+    }
+    st.total_rows = new_total_rows;
+    st.version = st.version.wrapping_add(1);
+  }
   fn apply_op_to_store(&self, store: &mut impl SqlTableStore, db: &str, op: &SqlStagedOp) -> Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError> {
     let key = (db.to_owned(), op.table().to_owned());
     let existing = store.get_table(&key);
@@ -871,27 +896,9 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
       let tx = txs.get(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
       let mut st = self.state.lock().map_err(|_| Self::lock_err())?;
       if st.version == tx.base_version {
-        let new_table_count = st.tables.len().saturating_add_signed(tx.overlay.table_delta);
-        let new_total_rows = st.total_rows.saturating_add_signed(tx.overlay.row_delta);
-        if new_table_count > self.limits.max_tables {
-          return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
-        }
-        if new_total_rows > self.limits.max_total_rows {
-          return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
-        }
+        let new_total_rows = self.validate_overlay_limits(&st, &tx.overlay)?;
         let Some(tx) = txs.remove(&id) else { return Ok(()) };
-        for (key, entry) in tx.overlay.touched {
-          match entry {
-            Some(table) => {
-              st.tables.insert(key, table);
-            }
-            None => {
-              st.tables.remove(&key);
-            }
-          }
-        }
-        st.total_rows = new_total_rows;
-        st.version = st.version.wrapping_add(1);
+        Self::apply_overlay(&mut st, tx.overlay, new_total_rows);
         return Ok(());
       }
       // Concurrent commit(s) occurred since `begin`: replay staged operations onto a fresh overlay
@@ -904,27 +911,9 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
           self.apply_op_to_store(&mut replay_store, &tx.db, op)?;
         }
       }
-      let new_table_count = st.tables.len().saturating_add_signed(replay.table_delta);
-      let new_total_rows = st.total_rows.saturating_add_signed(replay.row_delta);
-      if new_table_count > self.limits.max_tables {
-        return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
-      }
-      if new_total_rows > self.limits.max_total_rows {
-        return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
-      }
+      let new_total_rows = self.validate_overlay_limits(&st, &replay)?;
       txs.remove(&id);
-      for (key, entry) in replay.touched {
-        match entry {
-          Some(table) => {
-            st.tables.insert(key, table);
-          }
-          None => {
-            st.tables.remove(&key);
-          }
-        }
-      }
-      st.total_rows = new_total_rows;
-      st.version = st.version.wrapping_add(1);
+      Self::apply_overlay(&mut st, replay, new_total_rows);
       Ok(())
     })
   }

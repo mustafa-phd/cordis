@@ -322,6 +322,7 @@ impl Request {
   }
 
   #[cfg(feature = "forwarded")]
+  #[allow(clippy::needless_pass_by_value)]
   pub fn with_trust_proxy_policy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig, policy: crate::middleware::forwarded::ForwardedHeaderPolicy) -> Self {
     let m = trust_proxy.compile_with_policy(policy);
     let inner = Arc::make_mut(&mut self.inner);
@@ -563,6 +564,7 @@ impl Request {
     None
   }
 
+  #[allow(clippy::needless_pass_by_value)]
   pub fn with_headers(mut self, headers: Headers) -> Self {
     let has_cookie = headers.contains("cookie");
     #[cfg(feature = "forwarded")]

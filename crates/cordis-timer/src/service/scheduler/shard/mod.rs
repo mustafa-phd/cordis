@@ -21,7 +21,24 @@ use tokio::{
   time::Instant,
 };
 
-pub(in crate::service) type SlotPlanOutcome = (Option<u64>, bool, Option<EvictedJob>, Option<MisfireNotice>);
+#[derive(Default)]
+pub(in crate::service) struct SlotPlanOutcome {
+  pub(in crate::service) driver_gen: Option<u64>,
+  pub(in crate::service) should_notify: bool,
+  pub(in crate::service) evicted: Option<EvictedJob>,
+  pub(in crate::service) misfired: Option<MisfireNotice>,
+}
+
+impl SlotPlanOutcome {
+  #[inline]
+  pub(in crate::service::scheduler) const fn empty() -> Self {
+    Self { driver_gen: None, should_notify: false, evicted: None, misfired: None }
+  }
+  #[inline]
+  pub(in crate::service::scheduler) fn from_repeat((driver_gen, should_notify, evicted): (Option<u64>, bool, Option<EvictedJob>)) -> Self {
+    Self { driver_gen, should_notify, evicted, misfired: None }
+  }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ListLink {
@@ -273,7 +290,7 @@ impl Shard {
   pub(in crate::service) fn resume_job(self: &Arc<Self>, job_id: u64) -> bool {
     let Some((now, now_ms)) = self.now_and_ms_on_runtime() else { return false };
     let (resumed, empty) = self.run_drained(None, |shard, inner| {
-      let Some((driver_gen, should_notify, evicted, misfired)) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| shard.resume_slot_locked(inner, s, now, now_ms)) else {
+      let Some(SlotPlanOutcome { driver_gen, should_notify, evicted, misfired }) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| shard.resume_slot_locked(inner, s, now, now_ms)) else {
         return DrainedStep::new((false, false));
       };
       DrainedStep { result: (true, driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, misfired, driver_gen, should_notify }
@@ -287,7 +304,7 @@ impl Shard {
     let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
     let (res, empty) = self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) {
       Some((slot, _)) => match op(shard, inner, slot, now, now_ms) {
-        Ok((driver_gen, should_notify, evicted, misfired)) => {
+        Ok(SlotPlanOutcome { driver_gen, should_notify, evicted, misfired }) => {
           DrainedStep { result: (Ok(true), driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, misfired, driver_gen, should_notify }
         }
         Err(e) => DrainedStep::new((Err(e), false)),
@@ -354,14 +371,14 @@ impl Shard {
       on_heap.then(|| inner.heap_remove_slot(slot));
       let _ = inner.remove_deferred_slot(slot);
       let ev = (!defer).then(|| inner.terminal_evict_slot(slot, self, FLAG_FINISHED)).flatten();
-      return Ok((None, inner.idle_notify(), ev, None));
+      return Ok(SlotPlanOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: ev, misfired: None });
     }
     if should_pause {
       let (_, top) = Self::pause_slot_locked(inner, slot, now);
-      return Ok((None, top && inner.take_notify_token(), None, None));
+      return Ok(SlotPlanOutcome { driver_gen: None, should_notify: top && inner.take_notify_token(), evicted: None, misfired: None });
     }
     let (job_id, mut h_idx, wc_anchored, remaining_delay, next_run_ms, paused, wake_allow_all) = {
-      let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
+      let Some(job) = inner.get_slot_mut(slot) else { return Ok(SlotPlanOutcome::empty()) };
       let paused = flags & FLAG_PAUSED != 0;
       let wake = new_policy == OverlapPolicy::AllowAll && !paused && matches!(&job.body, JobBody::Repeat(_)) && job.can_dispatch_manual_work(false);
       (job.state.id, job.heap_index, job.rec_flags & REC_FLAG_WC_ANCHORED != 0, job.remaining_delay, load_ts(&job.state.next_run_ms), paused, wake)
@@ -395,8 +412,8 @@ impl Shard {
       }
       h_idx = inner.get_slot_mut(slot).map_or(NONE_SLOT, |j| j.heap_index);
       if paused || h_idx == NONE_SLOT {
-        let (dg, notify) = if wake_allow_all { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
-        return Ok((dg, notify, None, None));
+        let (driver_gen, should_notify) = if wake_allow_all { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
+        return Ok(SlotPlanOutcome { driver_gen, should_notify, evicted: None, misfired: None });
       }
       pre_dg = dg;
       pre_notify = notify;
@@ -408,11 +425,11 @@ impl Shard {
         let dl = inner.heap_keys[h_idx as usize].0;
         inner.heap_upsert_at(slot, h_idx, dl);
       }
-      let (dg, notify) = if wake_allow_all { enqueue_allow_all_wake(inner, pre_dg, pre_notify) } else { (pre_dg, pre_notify) };
-      return Ok((dg, notify, None, None));
+      let (driver_gen, should_notify) = if wake_allow_all { enqueue_allow_all_wake(inner, pre_dg, pre_notify) } else { (pre_dg, pre_notify) };
+      return Ok(SlotPlanOutcome { driver_gen, should_notify, evicted: None, misfired: None });
     }
     let heap_dl = inner.heap_keys[h_idx as usize].0;
-    let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
+    let Some(job) = inner.get_slot_mut(slot) else { return Ok(SlotPlanOutcome::empty()) };
     let replan = match &job.body {
       JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
       JobBody::After(_, None) => {
@@ -435,16 +452,15 @@ impl Shard {
         RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
       }),
     };
-    let (dg, notify, ev, mf) = match replan {
+    let mut out = match replan {
       Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
-      Err(next) => {
-        let (dg, notify, ev) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true);
-        (dg, notify, ev, None)
-      }
+      Err(next) => SlotPlanOutcome::from_repeat(inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true)),
     };
-    let (dg, notify) = (dg.or(pre_dg), notify || pre_notify);
-    let (dg, notify) = if wake_allow_all && ev.is_none() { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
-    Ok((dg, notify, ev, mf))
+    let (dg, notify) = (out.driver_gen.or(pre_dg), out.should_notify || pre_notify);
+    let (driver_gen, should_notify) = if wake_allow_all && out.evicted.is_none() { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
+    out.driver_gen = driver_gen;
+    out.should_notify = should_notify;
+    Ok(out)
   }
   pub(in crate::service) fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
     let empty = self.run_drained(None, |shard, inner| {
@@ -516,7 +532,7 @@ impl Shard {
       if let JobBody::Repeat(rb) = &mut job.body {
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
       }
-      return Some((None, false, None, None));
+      return Some(SlotPlanOutcome::empty());
     }
     let saved_rem = (job.rec_flags & REC_FLAG_SAVED_REM != 0).then(|| {
       job.rec_flags &= !REC_FLAG_SAVED_REM;
@@ -529,10 +545,7 @@ impl Shard {
         JobBody::Repeat(rb) => Err(rb.spec.initial_next(now, now_ms, saved_rem, None)),
       } {
         Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
-        Err(next) => {
-          let (dg, notify, ev) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true);
-          (dg, notify, ev, None)
-        }
+        Err(next) => SlotPlanOutcome::from_repeat(inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true)),
       },
     )
   }
@@ -604,7 +617,7 @@ impl Shard {
       }
     }
     (was_wc != is_now_wc).then(|| inner.set_slot_wall_clock(self, slot, is_now_wc));
-    ret_if!(deferred, Ok((None, false, None, None)));
+    ret_if!(deferred, Ok(SlotPlanOutcome::empty()));
     Ok(if is_after {
       let target = match next_sched {
         NextSchedule::Delay(d, _) => Ok(d),
@@ -613,8 +626,7 @@ impl Shard {
       };
       inner.schedule_after_or_evict(self, slot, now, now_ms, target)
     } else {
-      let (dg, notify, ev) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next_sched, true);
-      (dg, notify, ev, None)
+      SlotPlanOutcome::from_repeat(inner.schedule_repeat_or_evict(self, slot, now, now_ms, next_sched, true))
     })
   }
   pub(in crate::service) fn trigger_job(self: &Arc<Self>, job_id: u64) -> bool {

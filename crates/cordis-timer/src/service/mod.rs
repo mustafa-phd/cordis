@@ -335,6 +335,7 @@ impl TimerService {
   }
   /// Updates schedule options in place on the active timer job registered under `name`.
   /// Returns `Ok(true)` if an active job was found and updated, or `Ok(false)` if no active job matched `name`.
+  #[allow(clippy::needless_pass_by_value)]
   pub fn update_options_by_name(&self, name: &str, update: JobOptionsUpdate) -> Result<bool, ScheduleError> {
     current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).update_options(Some(&s), id, &update, true)))
   }
@@ -357,12 +358,12 @@ impl TimerService {
       let now = s.now_on_runtime();
       let now_ms = s.clock.now_ms_at(now);
       s.mutate_group(group, |shard, inner, slot| {
-        shard.resume_slot_locked(inner, slot, now, now_ms).map_or_else(GroupMutation::default, |(driver_gen, should_notify, evicted, misfired)| GroupMutation {
+        shard.resume_slot_locked(inner, slot, now, now_ms).map_or_else(GroupMutation::default, |out| GroupMutation {
           changed: true,
-          driver_gen,
-          should_notify,
-          evicted,
-          misfired,
+          driver_gen: out.driver_gen,
+          should_notify: out.should_notify,
+          evicted: out.evicted,
+          misfired: out.misfired,
         })
       })
     })

@@ -1,5 +1,20 @@
 use super::*;
 
+async fn rollback_boot(include: Option<Include>, ctx: &Context, bridges: RegisteredWasmBridges, otlp_exporter: Option<cordis_package_wasm::OtlpExporterHandle>) {
+  if let Some(include) = include {
+    let _ = include.dispose().await;
+  }
+  let _ = ctx.fiber().dispose().await;
+  bridges.dispose();
+  #[cfg(feature = "http")]
+  if let Some(iso_ctx) = bridges.http_bridge_ctx {
+    let _ = iso_ctx.fiber().dispose().await;
+  }
+  if let Some(exporter) = otlp_exporter {
+    exporter.shutdown().await;
+  }
+}
+
 impl NativeRuntime {
   pub fn ctx(&self) -> &Context {
     &self.ctx
@@ -228,29 +243,12 @@ impl NativeRuntime {
       {
         Ok(include) => include,
         Err(err) => {
-          let _ = ctx.fiber().dispose().await;
-          bridges.dispose();
-          #[cfg(feature = "http")]
-          if let Some(iso_ctx) = bridges.http_bridge_ctx {
-            let _ = iso_ctx.fiber().dispose().await;
-          }
-          if let Some(exporter) = otlp_exporter {
-            exporter.shutdown().await;
-          }
+          rollback_boot(None, &ctx, bridges, otlp_exporter).await;
           return Err(StartupError::boot(err));
         }
       };
     if let Err(err) = include.settle().await {
-      let _ = include.dispose().await;
-      let _ = ctx.fiber().dispose().await;
-      bridges.dispose();
-      #[cfg(feature = "http")]
-      if let Some(iso_ctx) = bridges.http_bridge_ctx {
-        let _ = iso_ctx.fiber().dispose().await;
-      }
-      if let Some(exporter) = otlp_exporter {
-        exporter.shutdown().await;
-      }
+      rollback_boot(Some(include), &ctx, bridges, otlp_exporter).await;
       return Err(StartupError::boot(err));
     }
     include.clear_verified_boot_cache();
@@ -586,9 +584,7 @@ fn rewrite_oci_plugin_refs(items: &mut [ConfigValue], resolved: &HashMap<String,
   }
 }
 
-async fn materialize_declarative_oci_plugins(
-  effective_tree: &mut [ConfigValue], config: &WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], base_dir: &Path, cfg_dir: &Path,
-) -> Result<(), String> {
+async fn materialize_declarative_oci_plugins(effective_tree: &mut [ConfigValue], config: &WorkerConfig, extra_trust_keys: &[MlDsa65PublicKey], base_dir: &Path, cfg_dir: &Path) -> Result<(), String> {
   let mut refs = Vec::new();
   collect_oci_plugin_refs(effective_tree, &mut refs);
   if refs.is_empty() {

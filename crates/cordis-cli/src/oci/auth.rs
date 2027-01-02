@@ -61,7 +61,7 @@ pub fn validate_credential_helper_name(name: &str) -> Result<&str, String> {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct DockerCredentialConfig {
+struct DockerCredentialConfig {
   creds_store: Option<String>,
   cred_helpers: FxHashMap<String, (String, String)>,
   auths: FxHashMap<String, RegistryCredentials>,
@@ -137,7 +137,7 @@ fn parse_docker_config_map(root: &Map<String, Value>) -> DockerCredentialConfig 
   cfg
 }
 
-pub(super) fn load_docker_credential_config(path: Option<&Path>) -> DockerCredentialConfig {
+fn load_docker_credential_config(path: Option<&Path>) -> DockerCredentialConfig {
   let Some(config_path) = path.map(Path::to_path_buf).or_else(default_docker_config_path) else {
     return DockerCredentialConfig::default();
   };

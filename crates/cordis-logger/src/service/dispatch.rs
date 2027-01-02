@@ -139,10 +139,19 @@ pub(super) fn shared_or_arc_str(shared: &Arc<str>, s: &str) -> Arc<str> {
   if shared.as_ref() == s { Arc::clone(shared) } else { Arc::from(s) }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MessageMeta {
+  pub(super) sn: u64,
+  pub(super) ts: u64,
+  pub(super) kind: LoggerType,
+  pub(super) level: u8,
+  pub(super) location: Option<(&'static str, u32)>,
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(clippy::needless_pass_by_value))]
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-  (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>,
-  span: Option<(SpanContext, Option<&SpanMeta>)>, (capture_thread, should_capture_stacktrace): (u8, bool), pooled: Option<Arc<Message>>, fill: F,
+  MessageMeta { sn, ts, kind, level, location }: MessageMeta, (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>,
+  (capture_thread, should_capture_stacktrace): (u8, bool), pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
   let args = if args.is_empty() { args } else { clamp_args(args) };
   let (file, line) = match location {

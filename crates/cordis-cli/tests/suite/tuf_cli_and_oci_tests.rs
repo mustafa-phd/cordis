@@ -637,3 +637,397 @@ mod oci_tuf_tests {
     server.abort();
   }
 }
+
+#[test]
+fn tuf_m_of_n_targets_threshold_accepts_distinct_and_rejects_insufficient_or_duplicate() {
+  use cordis_integrity::{PostcardCodec as _, SignedTargetsMeta};
+
+  let dir = TestProject::new("tuf-m-of-n");
+  let store_path = dir.path().join("trust.postcard");
+  let state_path = dir.path().join("tuf-state.postcard");
+  let wasm_path = dir.write_file("plugin.wasm", VALID_COMPONENT_WASM);
+
+  let root_kg = gen_key(&dir, "root", KeygenRole::Root, None, true).unwrap();
+  let ts_kg = gen_key(&dir, "ts", KeygenRole::Timestamp, None, true).unwrap();
+  let snap_kg = gen_key(&dir, "snap", KeygenRole::Snapshot, None, true).unwrap();
+  let tgt1_kg = gen_key(&dir, "tgt1", KeygenRole::Targets, None, true).unwrap();
+  let tgt2_kg = gen_key(&dir, "tgt2", KeygenRole::Targets, None, true).unwrap();
+
+  run_trust(&TrustAction::Init(TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root_kg.public_key_path)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    force: true,
+    json: false,
+  }))
+  .unwrap();
+  for (pk, role) in [(&ts_kg.public_key_path, "timestamp"), (&snap_kg.public_key_path, "snapshot"), (&tgt1_kg.public_key_path, "targets"), (&tgt2_kg.public_key_path, "targets")] {
+    run_trust(&TrustAction::Add(TrustAddOptions {
+      store_path: ps(&store_path),
+      public_key_path: ps(pk),
+      role: Some(role.into()),
+      not_before: None,
+      key_expires_at: None,
+      signer_name: None,
+      root_key_path: Some(ps(&root_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      expires_at: None,
+      out_path: None,
+      json: false,
+    }))
+    .unwrap();
+  }
+
+  let future = current_unix_secs("m-of-n").unwrap() + 86_400;
+  let sign_snap_ts = |ver: u64, tgt: &std::path::Path, pfx: &str| {
+    let snap = dir.path().join(format!("{pfx}-snapshot.postcard"));
+    let ts = dir.path().join(format!("{pfx}-timestamp.postcard"));
+    run_trust(&TrustAction::SignSnapshot(TrustSignSnapshotOptions {
+      store_path: ps(&store_path),
+      out_path: ps(&snap),
+      version: ver,
+      expires_at: future,
+      targets_files: vec![ps(tgt)],
+      signing_key_path: Some(ps(&snap_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    }))
+    .unwrap();
+    run_trust(&TrustAction::SignTimestamp(TrustSignTimestampOptions {
+      store_path: ps(&store_path),
+      out_path: ps(&ts),
+      version: ver,
+      expires_at: future,
+      snapshot_path: ps(&snap),
+      signing_key_path: Some(ps(&ts_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    }))
+    .unwrap();
+    (ts, snap)
+  };
+
+  // 1. 2-of-2 distinct Targets keys -> accepted when targets_threshold = 2.
+  let tgt_2of2 = dir.path().join("targets-2of2.postcard");
+  run_trust(&TrustAction::SignTargets(TrustSignTargetsOptions {
+    store_path: ps(&store_path),
+    out_path: ps(&tgt_2of2),
+    role_name: "targets".into(),
+    version: 1,
+    expires_at: future,
+    targets: vec![ps(&wasm_path)],
+    signing_keys: vec![ps(&tgt1_kg.secret_key_path), ps(&tgt2_kg.secret_key_path)],
+    key_env: None,
+    password_stdin: false,
+    json: false,
+  }))
+  .unwrap();
+  let (ts_ok, snap_ok) = sign_snap_ts(1, &tgt_2of2, "ok");
+  let TrustCommandOutput::VerifyTuf(out_ok) = run_trust(&TrustAction::VerifyTuf(TrustVerifyTufOptions {
+    store_path: ps(&store_path),
+    timestamp_path: ps(&ts_ok),
+    snapshot_path: ps(&snap_ok),
+    targets_path: Some(ps(&tgt_2of2)),
+    target_files: vec![ps(&wasm_path)],
+    state_path: Some(ps(&state_path)),
+    targets_threshold: 2,
+    now: None,
+    json: false,
+  }))
+  .unwrap() else {
+    panic!("expected VerifyTuf output");
+  };
+  assert_eq!((out_ok.timestamp_version, out_ok.snapshot_version, out_ok.targets_version, out_ok.targets_verified), (1, 1, Some(1), 1));
+
+  // 2. Insufficient signatures (1 of 2) -> rejected.
+  let tgt_1of2 = dir.path().join("targets-1of2.postcard");
+  run_trust(&TrustAction::SignTargets(TrustSignTargetsOptions {
+    store_path: ps(&store_path),
+    out_path: ps(&tgt_1of2),
+    role_name: "targets".into(),
+    version: 2,
+    expires_at: future,
+    targets: vec![ps(&wasm_path)],
+    signing_keys: vec![ps(&tgt1_kg.secret_key_path)],
+    key_env: None,
+    password_stdin: false,
+    json: false,
+  }))
+  .unwrap();
+  let (ts_1, snap_1) = sign_snap_ts(2, &tgt_1of2, "insuff");
+  assert_err_contains(
+    run_trust(&TrustAction::VerifyTuf(TrustVerifyTufOptions {
+      store_path: ps(&store_path),
+      timestamp_path: ps(&ts_1),
+      snapshot_path: ps(&snap_1),
+      targets_path: Some(ps(&tgt_1of2)),
+      target_files: vec![ps(&wasm_path)],
+      state_path: None,
+      targets_threshold: 2,
+      now: None,
+      json: false,
+    })),
+    "threshold",
+  );
+
+  // 3. Duplicate keyid (same key repeated twice) -> rejected at SignTargets, serialization, deserialization, and SignSnapshot.
+  assert_err_contains(
+    run_trust(&TrustAction::SignTargets(TrustSignTargetsOptions {
+      store_path: ps(&store_path),
+      out_path: ps(dir.path().join("targets-dup-cli.postcard")),
+      role_name: "targets".into(),
+      version: 3,
+      expires_at: future,
+      targets: vec![ps(&wasm_path)],
+      signing_keys: vec![ps(&tgt1_kg.secret_key_path), ps(&tgt1_kg.secret_key_path)],
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    })),
+    "duplicate",
+  );
+  let mut dup_targets = SignedTargetsMeta::from_postcard(&std::fs::read(&tgt_1of2).unwrap()).unwrap();
+  let first_sig = dup_targets.signatures[0].clone();
+  dup_targets.signatures.push(first_sig);
+  assert_err_contains(dup_targets.to_postcard(), "duplicate");
+  let dup_bytes = postcard::to_allocvec(&dup_targets).unwrap();
+  let tgt_dup = dir.write_file("targets-dup.postcard", &dup_bytes);
+  assert_err_contains(
+    run_trust(&TrustAction::SignSnapshot(TrustSignSnapshotOptions {
+      store_path: ps(&store_path),
+      out_path: ps(dir.path().join("dup-snapshot.postcard")),
+      version: 3,
+      expires_at: future,
+      targets_files: vec![ps(&tgt_dup)],
+      signing_key_path: Some(ps(&snap_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    })),
+    "duplicate",
+  );
+}
+
+#[tokio::test]
+async fn tuf_freshness_enforced_across_cli_run_boot_and_hmr_paths() {
+  use cordis_cli::{NativeRuntime, ReloadEvent, RunWasmOptions, SignWasmOptions, WasmHmr, run_sign_wasm, run_wasm_command_with_io};
+  use cordis_package_wasm::{TufFreshnessPolicy, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy};
+
+  let dir = TestProject::new("cli-tuf-e2e-paths");
+  let store_path = dir.path().join("trust.postcard");
+  let root_kg = gen_key(&dir, "root", KeygenRole::Root, None, true).unwrap();
+  let wasm_kg = gen_key(&dir, "wasm", KeygenRole::WasmPlugin, None, true).unwrap();
+  let ts_kg = gen_key(&dir, "ts", KeygenRole::Timestamp, None, true).unwrap();
+  let snap_kg = gen_key(&dir, "snap", KeygenRole::Snapshot, None, true).unwrap();
+  let tgt_kg = gen_key(&dir, "tgt", KeygenRole::Targets, None, true).unwrap();
+
+  run_trust(&TrustAction::Init(TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root_kg.public_key_path)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    force: true,
+    json: false,
+  }))
+  .unwrap();
+  for (pk, role) in [(&wasm_kg.public_key_path, "wasm-plugin"), (&ts_kg.public_key_path, "timestamp"), (&snap_kg.public_key_path, "snapshot"), (&tgt_kg.public_key_path, "targets")] {
+    run_trust(&TrustAction::Add(TrustAddOptions {
+      store_path: ps(&store_path),
+      public_key_path: ps(pk),
+      role: Some(role.into()),
+      not_before: None,
+      key_expires_at: None,
+      signer_name: None,
+      root_key_path: Some(ps(&root_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      expires_at: None,
+      out_path: None,
+      json: false,
+    }))
+    .unwrap();
+  }
+
+  let future = current_unix_secs("cli-tuf-paths").unwrap() + 86_400;
+  let write_tuf_sidecars = |target_dir: &std::path::Path, wasm_file: &std::path::Path, ver: u64, ts_exp: u64| {
+    let tgt = target_dir.join("targets.postcard");
+    let snap = target_dir.join("snapshot.postcard");
+    let ts = target_dir.join("timestamp.postcard");
+    run_trust(&TrustAction::SignTargets(TrustSignTargetsOptions {
+      store_path: ps(&store_path),
+      out_path: ps(&tgt),
+      role_name: "targets".into(),
+      version: ver,
+      expires_at: future,
+      targets: vec![ps(wasm_file)],
+      signing_keys: vec![ps(&tgt_kg.secret_key_path)],
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    }))
+    .unwrap();
+    run_trust(&TrustAction::SignSnapshot(TrustSignSnapshotOptions {
+      store_path: ps(&store_path),
+      out_path: ps(&snap),
+      version: ver,
+      expires_at: future,
+      targets_files: vec![ps(&tgt)],
+      signing_key_path: Some(ps(&snap_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    }))
+    .unwrap();
+    run_trust(&TrustAction::SignTimestamp(TrustSignTimestampOptions {
+      store_path: ps(&store_path),
+      out_path: ps(&ts),
+      version: ver,
+      expires_at: ts_exp,
+      snapshot_path: ps(&snap),
+      signing_key_path: Some(ps(&ts_kg.secret_key_path)),
+      key_env: None,
+      password_stdin: false,
+      json: false,
+    }))
+    .unwrap();
+  };
+
+  // --- Path 1: Standalone `run_wasm_command_with_io` (WasmSource::Bytes signed path) ---
+  let cli_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (func (export "run") (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m))
+      (func $run (result (result)) (canon lift (core func $i "run")))
+      (instance $run_inst (export "run" (func $run)))
+      (export "wasi:cli/run@0.2.0" (instance $run_inst))
+    )"#,
+  )
+  .unwrap();
+  let run_dir = dir.create_dir("standalone");
+  let run_wasm_path = dir.write_file("standalone/cmd.wasm", &cli_wasm);
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&run_wasm_path), secret_key_path: ps(&wasm_kg.secret_key_path), plugin_name: Some("cmd".into()), ..Default::default() }).unwrap();
+  let run_state = dir.path().join("standalone-tuf-state.postcard");
+
+  // Fresh v2 accepted and advances persisted state to v2.
+  write_tuf_sidecars(&run_dir, &run_wasm_path, 2, future);
+  let ok = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&run_wasm_path), trust_keys: vec![ps(&store_path)], require_tuf: true, tuf_state: Some(ps(&run_state)), ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(ok.exit_code, 0);
+
+  // Rollback to v1 rejected.
+  write_tuf_sidecars(&run_dir, &run_wasm_path, 1, future);
+  assert_err_contains(
+    run_wasm_command_with_io(
+      &RunWasmOptions { wasm_path: ps(&run_wasm_path), trust_keys: vec![ps(&store_path)], require_tuf: true, tuf_state: Some(ps(&run_state)), ..Default::default() },
+      None,
+      None,
+    )
+    .await,
+    "rolls back",
+  );
+
+  // Expired v3 rejected.
+  write_tuf_sidecars(&run_dir, &run_wasm_path, 3, 1);
+  assert_err_contains(
+    run_wasm_command_with_io(
+      &RunWasmOptions { wasm_path: ps(&run_wasm_path), trust_keys: vec![ps(&store_path)], require_tuf: true, tuf_state: Some(ps(&run_state)), ..Default::default() },
+      None,
+      None,
+    )
+    .await,
+    "expired",
+  );
+
+  // --- Path 2: Runtime boot (`WasmSpawnerState` WasmSource::Bytes signed path) ---
+  let host_wasm = crate::common::build_static_plugin_wasm(b"tuf-boot-plug", b"ev");
+  let boot_dir = dir.create_dir("boot-app");
+  let boot_wasm_path = dir.write_file("boot-app/boot-plug.wasm", &host_wasm);
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&boot_wasm_path), secret_key_path: ps(&wasm_kg.secret_key_path), plugin_name: Some("boot-plug".into()), ..Default::default() }).unwrap();
+  let boot_cfg_path = dir.write_file("boot-app/cordis.yml", "- id: boot-plug\n  name: ./boot-plug.wasm\n");
+  let boot_state = dir.path().join("boot-tuf-state.postcard");
+  let empty_env = std::collections::BTreeMap::new();
+  let log_svc = cordis_logger::LoggerService::default();
+
+  // Fresh v2 accepted.
+  write_tuf_sidecars(&boot_dir, &boot_wasm_path, 2, future);
+  let boot_cfg = WorkerConfig { path: ps(&boot_cfg_path), trust_keys: vec![ps(&store_path)], require_tuf: true, tuf_state: Some(ps(&boot_state)), ..Default::default() };
+  let rt = NativeRuntime::boot(&boot_cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&empty_env), ..Default::default() }).await.unwrap();
+  rt.shutdown().await;
+
+  // Rollback to v1 rejected.
+  write_tuf_sidecars(&boot_dir, &boot_wasm_path, 1, future);
+  let rb_err = NativeRuntime::boot(&boot_cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&empty_env), ..Default::default() })
+    .await
+    .err()
+    .expect("expected rollback rejection on boot");
+  assert!(rb_err.to_string().contains("rolls back"), "unexpected boot rollback error: {rb_err}");
+
+  // Expired v3 rejected.
+  write_tuf_sidecars(&boot_dir, &boot_wasm_path, 3, 1);
+  let exp_err = NativeRuntime::boot(&boot_cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&empty_env), ..Default::default() })
+    .await
+    .err()
+    .expect("expected expiry rejection on boot");
+  assert!(exp_err.to_string().contains("expired"), "unexpected boot expiry error: {exp_err}");
+
+  // --- Path 3: HMR reload (`WasmHmr::reload_path` WasmSource::Bytes signed path) ---
+  let hmr_dir = dir.create_dir("hmr-app");
+  let hmr_wasm_v1 = crate::common::build_static_plugin_wasm(b"tuf-hmr-v1", b"ev");
+  let hmr_wasm_v2 = crate::common::build_static_plugin_wasm(b"tuf-hmr-v2", b"ev");
+  let hmr_wasm_path = dir.write_file("hmr-app/hmr-plug.wasm", &hmr_wasm_v1);
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&hmr_wasm_path), secret_key_path: ps(&wasm_kg.secret_key_path), plugin_name: Some("hmr-plug".into()), ..Default::default() }).unwrap();
+  let hmr_state = dir.path().join("hmr-tuf-state.postcard");
+  let trust_store = cordis_package_wasm::load_trust_store_from_path(&store_path).unwrap();
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::Strict)
+    .with_trust_store(trust_store)
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&hmr_state))
+    .unwrap();
+  let ctx = cordis_core::Context::new();
+  let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+
+  // Initial v2 load and registration.
+  write_tuf_sidecars(&hmr_dir, &hmr_wasm_path, 2, future);
+  let compiled_v1 = loader.compile(cordis_package_wasm::WasmSource::file(&hmr_wasm_path), cordis_package_wasm::CompileOptions::new()).await.unwrap().unwrap();
+  let manifest = WasmPluginManifest::new("hmr-plug");
+  let comp = loader.into_component(compiled_v1, cordis_package_wasm::ComponentOptions::new().with_manifest(manifest.clone())).unwrap();
+  let fiber = ctx.use_component_with(comp.clone(), std::sync::Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
+  fiber.await_active().await.unwrap();
+  hmr.register(&hmr_wasm_path, comp, manifest, None).unwrap();
+
+  // Reload to fresh v3 succeeds.
+  std::fs::write(&hmr_wasm_path, &hmr_wasm_v2).unwrap();
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&hmr_wasm_path), secret_key_path: ps(&wasm_kg.secret_key_path), plugin_name: Some("hmr-plug".into()), ..Default::default() }).unwrap();
+  write_tuf_sidecars(&hmr_dir, &hmr_wasm_path, 3, future);
+  let ev_ok = hmr.reload_path(&hmr_wasm_path).await;
+  assert!(matches!(ev_ok, ReloadEvent::Reloaded { .. }), "expected HMR Reloaded, got {ev_ok:?}");
+
+  // Reload rollback to v2 fails.
+  write_tuf_sidecars(&hmr_dir, &hmr_wasm_path, 2, future);
+  let ev_rb = hmr.reload_path(&hmr_wasm_path).await;
+  assert!(matches!(ev_rb, ReloadEvent::Failed { ref error, .. } if error.message.contains("rolls back")), "expected HMR rollback failure, got {ev_rb:?}");
+
+  // Reload expired v4 fails.
+  write_tuf_sidecars(&hmr_dir, &hmr_wasm_path, 4, 1);
+  let ev_exp = hmr.reload_path(&hmr_wasm_path).await;
+  assert!(matches!(ev_exp, ReloadEvent::Failed { ref error, .. } if error.message.contains("expired")), "expected HMR expiry failure, got {ev_exp:?}");
+
+  hmr.dispose();
+  let _ = ctx.fiber().dispose().await;
+}

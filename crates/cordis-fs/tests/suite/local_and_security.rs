@@ -1674,18 +1674,17 @@ async fn local_fs_virtual_procfs_and_growing_file_reads() {
 
   #[cfg(target_os = "linux")]
   {
-    if let Ok(std_comm) = std::fs::read("/proc/self/comm") {
-      let comm_url = Url::from_file_path("/proc/self/comm").unwrap();
-      assert!(fs.read_bytes(&comm_url).await.unwrap() == std_comm && fs.file(&comm_url).unwrap().bytes().await.unwrap() == std_comm && !std_comm.is_empty());
-      let n = std_comm.len().min(3) as i64;
-      assert_eq!(fs.file(&comm_url).unwrap().slice(Some(0), Some(n)).bytes().await.unwrap(), &std_comm[..n as usize]);
-      assert!(fs.file(&comm_url).unwrap().slice(Some(n), Some(n)).bytes().await.unwrap().is_empty());
-    }
-    if let Ok(std_status) = std::fs::read("/proc/self/status") {
-      assert!(!std_status.is_empty());
-      let su = Url::from_file_path("/proc/self/status").unwrap();
-      assert!(fs.read_bytes(&su).await.unwrap().starts_with(b"Name:\t") && fs.file(&su).unwrap().bytes().await.unwrap().starts_with(b"Name:\t"));
-    }
+    let std_comm = std::fs::read("/proc/self/comm").expect("reading /proc/self/comm must succeed on Linux");
+    let comm_url = Url::from_file_path("/proc/self/comm").unwrap();
+    assert!(fs.read_bytes(&comm_url).await.unwrap() == std_comm && fs.file(&comm_url).unwrap().bytes().await.unwrap() == std_comm && !std_comm.is_empty());
+    let n = std_comm.len().min(3) as i64;
+    assert_eq!(fs.file(&comm_url).unwrap().slice(Some(0), Some(n)).bytes().await.unwrap(), &std_comm[..n as usize]);
+    assert!(fs.file(&comm_url).unwrap().slice(Some(n), Some(n)).bytes().await.unwrap().is_empty());
+
+    let std_status = std::fs::read("/proc/self/status").expect("reading /proc/self/status must succeed on Linux");
+    assert!(!std_status.is_empty());
+    let su = Url::from_file_path("/proc/self/status").unwrap();
+    assert!(fs.read_bytes(&su).await.unwrap().starts_with(b"Name:\t") && fs.file(&su).unwrap().bytes().await.unwrap().starts_with(b"Name:\t"));
   }
 }
 
@@ -2111,20 +2110,15 @@ async fn local_walk_sort_inline_stat_and_same_file_system() {
   {
     use std::os::unix::fs::MetadataExt as _;
     let temp_dev = std::fs::metadata(dir.path()).unwrap().dev();
-    if let Ok(proc_meta) = std::fs::metadata("/proc")
-      && proc_meta.dev() != temp_dev
-    {
-      dir.symlink("/proc", "proc_mount");
-      let unconf = local_fs();
-      let pruned: Vec<_> = unconf.walk_with(&root_url, WalkOptions { follow_symlinks: true, same_file_system: true, max_depth: Some(2), ..Default::default() }).map(Result::unwrap).collect().await;
-      assert!(pruned.iter().all(|e| !e.relative_path.starts_with("proc_mount/")));
-      let crossed: Vec<_> = unconf
-        .walk_with(&root_url, WalkOptions { follow_symlinks: true, same_file_system: false, max_depth: Some(2), max_entries: Some(64), ..Default::default() })
-        .map(Result::unwrap)
-        .collect()
-        .await;
-      assert!(crossed.iter().any(|e| e.relative_path.starts_with("proc_mount/")));
-    }
+    let proc_meta = std::fs::metadata("/proc").expect("stat /proc must succeed on Linux");
+    assert_ne!(proc_meta.dev(), temp_dev, "/proc must reside on a distinct device from temp dir");
+    dir.symlink("/proc", "proc_mount");
+    let unconf = local_fs();
+    let pruned: Vec<_> = unconf.walk_with(&root_url, WalkOptions { follow_symlinks: true, same_file_system: true, max_depth: Some(2), ..Default::default() }).map(Result::unwrap).collect().await;
+    assert!(pruned.iter().all(|e| !e.relative_path.starts_with("proc_mount/")));
+    let crossed: Vec<_> =
+      unconf.walk_with(&root_url, WalkOptions { follow_symlinks: true, same_file_system: false, max_depth: Some(2), max_entries: Some(64), ..Default::default() }).map(Result::unwrap).collect().await;
+    assert!(crossed.iter().any(|e| e.relative_path.starts_with("proc_mount/")));
   }
 }
 
@@ -5672,7 +5666,9 @@ async fn level1_parity_access_dir_ref_and_copy_local() {
     assert_err!(fs.access(dir.url("root/escape.txt"), AccessMode::Write).await, InterceptDenied);
     fs.access(dir.url("root/link.txt"), AccessMode::Write).await.unwrap();
     use std::os::unix::fs::MetadataExt as _;
-    if std::fs::metadata(dir.join("root/src.txt")).unwrap().uid() != 0 {
+    if std::fs::metadata(dir.join("root/src.txt")).unwrap().uid() == 0 {
+      run_unprivileged_self_test("local_and_security::level1_parity_access_dir_ref_and_copy_local");
+    } else {
       fs.set_permissions(dir.url("root/src.txt"), 0o444).await.unwrap();
       assert_err!(fs.access(dir.url("root/src.txt"), AccessMode::Write).await, PermissionDenied);
       fs.set_permissions(dir.url("root/src.txt"), 0o644).await.unwrap();
@@ -5747,7 +5743,9 @@ async fn access_confined_rejects_symlink_escapes_and_pins_targets() {
     client.access(dir.url("root/sub/in_link.txt"), AccessMode::Write).await.unwrap();
     client.access(dir.url("root/sub/to_root/"), AccessMode::Write).await.unwrap();
 
-    if std::fs::metadata(dir.join("root/inside.txt")).unwrap().uid() != 0 {
+    if std::fs::metadata(dir.join("root/inside.txt")).unwrap().uid() == 0 {
+      run_unprivileged_self_test("local_and_security::access_confined_rejects_symlink_escapes_and_pins_targets");
+    } else {
       client.set_permissions(dir.url("root/inside.txt"), 0o444).await.unwrap();
       assert_err!(client.access(dir.url("root/sub/in_link.txt"), AccessMode::Write).await, PermissionDenied);
       client.set_permissions(dir.url("root/inside.txt"), 0o644).await.unwrap();

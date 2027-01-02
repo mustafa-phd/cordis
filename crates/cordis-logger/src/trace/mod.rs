@@ -39,7 +39,7 @@ thread_local! {
   static CURRENT_SPAN_META: Cell<Option<Arc<SpanMeta>>> = const { Cell::new(None) };
 }
 
-pub(crate) fn current_span_owned() -> Option<(SpanContext, Option<Arc<SpanMeta>>)> {
+fn current_span_owned() -> Option<(SpanContext, Option<Arc<SpanMeta>>)> {
   CURRENT_SPAN
     .try_with(|s| (s.state.get(), s.ctx.get()))
     .ok()

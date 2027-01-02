@@ -387,7 +387,9 @@ async fn indexed_clock_ring_eviction_and_trie_descendant_invalidation_under_high
   assert_eq!(scoped_keep.read_text(&file_url(&sub_keep.join("f.txt"))).await.unwrap(), "v1-290");
 
   fs.rename(dir_url(&branch), dir_url(&base.join("branch_renamed"))).await.unwrap();
-  assert!(scoped_keep.read_text(&file_url(&sub_keep.join("f.txt"))).await.is_err());
+  let err = scoped_keep.read_text(&file_url(&sub_keep.join("f.txt"))).await.unwrap_err();
+  let err_lower = err.to_string().to_ascii_lowercase();
+  assert!(err_lower.contains("not found") || err_lower.contains("no such file") || err_lower.contains("denied") || err_lower.contains("missing"), "unexpected post-rename read error: {err}");
 }
 
 #[tokio::test]

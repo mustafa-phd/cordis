@@ -520,11 +520,10 @@ impl ScopeStore {
     if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
       return Err(CoreError::Disposed);
     }
-    let bucket = seeded.entry(Arc::clone(&name)).or_default();
-    if bucket.contains_key(&realm) {
+    if seeded.get(name.as_ref()).is_some_and(|b| b.contains_key(&realm)) {
       return Err(CoreError::AlreadyRegistered { service: name.as_ref().to_owned(), owner: owner.to_owned() });
     }
-    bucket.insert(realm, Some((value, check)));
+    seeded.entry(name).or_default().insert(realm, Some((value, check)));
     self.has_seeds.store(true, Ordering::Release);
     self.tree_has_seeds.store(true, Ordering::Release);
     Ok(())

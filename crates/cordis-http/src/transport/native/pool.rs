@@ -3,7 +3,7 @@ use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnec
 use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, UpgradeIoSlot};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
-use super::connect::{HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
+use super::connect::{ClientTrailerHooks, HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
 use crate::AsciiStr;
 use crate::proxy::ProxyScheme;
 use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
@@ -426,7 +426,7 @@ fn build_client_for_key(
     sc.build()
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host().to_owned(), pa.map(Arc::from), bp, lb, ph, tls, tcp_opts);
-  let trailers = (env.trailer_registry.clone(), req_trailers, on_informational, upgrade_io, capture_trailers);
+  let trailers = ClientTrailerHooks { registry: env.trailer_registry.clone(), req_trailers, on_informational, upgrade_io, capture_trailers };
   let new_tls_store = || -> Option<TlsInfoStore> {
     #[cfg(feature = "tls")]
     {

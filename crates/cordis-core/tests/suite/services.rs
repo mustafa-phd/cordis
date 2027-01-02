@@ -4821,7 +4821,7 @@ async fn scope_owned_override_notifies_dependents_on_activation_and_cleans_up() 
   let ss = Arc::clone(&scope_slot);
   let dep_seen = Arc::new(Mutex::new(Vec::<String>::new()));
   let ds = Arc::clone(&dep_seen);
-  let dep_fiber_slot = Arc::new(Mutex::new(None::<cordis_core::Fiber>));
+  let dep_fiber_slot = Arc::new(Mutex::new(None::<Fiber>));
   let dfs = Arc::clone(&dep_fiber_slot);
 
   // Provider fiber registers a scope-owned override while Loading (before becoming Active).

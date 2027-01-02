@@ -15,7 +15,7 @@ pub(crate) use manifest::{walk_config_objects, walk_wasm_decls};
 pub use policy::resolve_worker_wasm_capabilities;
 pub(crate) use policy::{
   BootWasmPolicy, ManifestCheckMode, build_cli_wasm_inserts, load_cli_wasm_dependencies, load_manifest_wasm_dependencies, prepare_boot_wasm_policy, prepare_wasm_decl_with_verified,
-  read_confined_provenance_async, verify_wasm_bundle_envelope,
+  read_confined_provenance_async, read_confined_tuf_bundle_async, verify_wasm_bundle_envelope,
 };
 #[cfg(feature = "hmr")]
 pub(crate) use policy::{resolve_wasm_manifest_from_preread, validate_manifest_policy};
@@ -161,6 +161,7 @@ impl WasmPluginTable {
 type PrevalidatedWasmMap = Arc<Mutex<HashMap<(Vec<String>, Option<String>, String), (u64, PathBuf, WasmPluginManifest)>>>;
 type VerifiedBootWasmMap = Arc<Mutex<HashMap<PathBuf, VerifiedWasmBundle>>>;
 impl WasmSpawnerState {
+  #[allow(clippy::needless_pass_by_value)]
   pub fn new(loader: Option<WasmPluginLoader>, base_dir: Option<PathBuf>, preloaded_manifests: Arc<HashMap<String, WasmPluginManifest>>) -> Self {
     Self::with_registry(loader, base_dir, Arc::new(WasmManifestRegistry::from_map((*preloaded_manifests).clone())))
   }
@@ -378,7 +379,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
         loader.clone().with_dependencies(loaded_deps)
       };
       let taken_pre_verified = lock(pre_verified).take();
-      let (source, envelope, provenance) = match taken_pre_verified {
+      let (source, envelope, provenance, tuf_metadata) = match taken_pre_verified {
         Some((bytes, env)) => {
           if let Some(expected_md) = env.body.manifest_digest {
             ensure(expected_md == cordis_package_wasm::manifest_canonical_digest(manifest), || {
@@ -394,12 +395,13 @@ pub(crate) async fn spawn_wasm_inner_fiber(
           } else {
             None
           };
-          (WasmSource::bytes(manifest.name.clone(), bytes), manifest.signature.is_none().then_some(env), provenance)
+          let tuf_metadata = if plugin_loader.tuf_policy().is_some() { read_confined_tuf_bundle_async(path.clone()).await.map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))? } else { None };
+          (WasmSource::bytes(manifest.name.clone(), bytes), manifest.signature.is_none().then_some(env), provenance, tuf_metadata)
         }
-        None => (WasmSource::File(path.clone()), None, None),
+        None => (WasmSource::File(path.clone()), None, None, None),
       };
       let compiled = plugin_loader
-        .compile(source, CompileOptions { envelope, manifest: Some((**manifest).clone()), provenance, ..Default::default() })
+        .compile(source, CompileOptions { envelope, manifest: Some((**manifest).clone()), provenance, tuf_metadata, ..Default::default() })
         .await
         .map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?
         .ok_or_else(|| cerr("WASM_COMPILE_FAILED: unexpected cache skip"))?;

@@ -831,9 +831,22 @@ fn file_exporter_gzip_staging_failure_preserves_batch_and_tracks_uncompressed_ar
   // (rename only needs directory write permission) while stage_gzip_archive fails opening it for read.
   std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o200)).unwrap();
   if std::fs::File::open(&active).is_ok() {
-    // Running as root bypasses DAC read bits; restore perms and exit early.
+    // Running as root bypasses DAC read bits; restore perms and re-run as unprivileged UID 65534.
     std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644)).unwrap();
     exp.shutdown();
+    use std::os::unix::process::CommandExt as _;
+    assert!(std::env::var_os("CORDIS_LOGGER_DROPPED_UID").is_none(), "privilege drop failed: subprocess still bypasses DAC permissions with CORDIS_LOGGER_DROPPED_UID set");
+    let output = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "file_reopen::file_exporter_gzip_staging_failure_preserves_batch_and_tracks_uncompressed_archive", "--nocapture"])
+      .env("CORDIS_LOGGER_DROPPED_UID", "1")
+      .uid(65534)
+      .gid(65534)
+      .output()
+      .unwrap_or_else(|e| panic!("spawn unprivileged UID 65534 probe: {e}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "unprivileged probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("1 passed"), "unprivileged probe did not execute target test:\nstdout:\n{stdout}\nstderr:\n{stderr}");
     return;
   }
 
