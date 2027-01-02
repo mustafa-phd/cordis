@@ -130,7 +130,7 @@ impl Fs {
     let no_clobber = opts.is_no_clobber();
     let err_on_exist = opts.is_error_on_exist();
     if !opts.atomic && sm.id == dm.id && sm.provider.supported_ops().copy {
-      let follow = if sm.provider.capabilities().local_confinement { (opts.dereference, !no_clobber && opts.dereference) } else { (true, !no_clobber) };
+      let follow = (if sm.provider.capabilities().local_confinement { opts.dereference } else { true }, !no_clobber);
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", follow).await?;
       match sm.provider.copy_with(cf, ct, CopyOptions { exclude: Vec::new(), filter: None, ..opts.clone() }, &ctx).await {
         Ok(n) => return Ok(n),
@@ -217,8 +217,7 @@ impl Fs {
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
     }
-    let native_same_mount =
-      !opts.atomic && !opts.dereference && opts.filter.is_none() && sm.id == dm.id && sm.provider.supported_ops().copy && (self.policy.is_none() || sm.provider.capabilities().local_confinement);
+    let native_same_mount = !opts.atomic && !opts.dereference && opts.filter.is_none() && sm.id == dm.id && sm.provider.supported_ops().copy && self.policy.is_none();
     let src_type = if !native_same_mount && sm.provider.supported_ops().stat && (!opts.dereference || opts.filter.is_some() || opts.atomic) {
       Some((if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? }).entry_type)
     } else {

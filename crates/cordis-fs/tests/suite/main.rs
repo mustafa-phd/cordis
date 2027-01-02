@@ -9,6 +9,7 @@ mod core_memory;
 #[cfg(all(feature = "local", feature = "memory", not(target_arch = "wasm32")))]
 mod differential_fs;
 mod differential_glob;
+mod hardening_and_perf;
 #[cfg(feature = "local")]
 mod local_and_security;
 mod open_temp_file;

@@ -113,6 +113,9 @@ impl<'de> Deserialize<'de> for AccessMode {
       fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an access mode bitmask (0..=7) or mode string (exists, read, write, execute)")
       }
+      fn visit_u8<E: de::Error>(self, v: u8) -> Result<Self::Value, E> {
+        if v <= AccessMode::ALL.0 { Ok(AccessMode(v)) } else { Err(E::custom(format!("invalid access mode bits: {v}"))) }
+      }
       fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
         if v <= u64::from(AccessMode::ALL.0) { Ok(AccessMode(v as u8)) } else { Err(E::custom(format!("invalid access mode bits: {v}"))) }
       }
@@ -128,7 +131,7 @@ impl<'de> Deserialize<'de> for AccessMode {
         }
       }
     }
-    deserializer.deserialize_any(AccessModeVisitor)
+    if deserializer.is_human_readable() { deserializer.deserialize_any(AccessModeVisitor) } else { deserializer.deserialize_u8(AccessModeVisitor) }
   }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +351,7 @@ pub struct WalkOptions {
   pub contents_first: bool,
   pub max_entries: Option<usize>,
   pub max_open: usize,
+  pub threads: usize,
   pub exclude: Vec<String>,
   pub sort: bool,
   pub same_file_system: bool,
@@ -374,6 +378,7 @@ impl Default for WalkOptions {
       contents_first: false,
       max_entries: None,
       max_open: 10,
+      threads: 1,
       exclude: Vec::new(),
       sort: true,
       same_file_system: false,
@@ -419,6 +424,10 @@ impl WalkOptions {
     self.max_open = max_open.max(1);
     self
   }
+  pub fn threads(mut self, threads: usize) -> Self {
+    self.threads = threads;
+    self
+  }
   pub fn filter_entry<F>(mut self, f: F) -> Self
   where
     F: Fn(&WalkFilterEntry<'_>) -> bool + Send + Sync + 'static,
@@ -434,7 +443,7 @@ impl WalkOptions {
     self
   }
 }
-impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat, ignore_hidden, gitignore, parents, git_exclude, git_global, ignore, custom_ignore_filenames], fns: [filter_entry, sort_by]);
+impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, threads, exclude, sort, same_file_system, stat, ignore_hidden, gitignore, parents, git_exclude, git_global, ignore, custom_ignore_filenames], fns: [filter_entry, sort_by]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkEntry {
   pub url: Url,

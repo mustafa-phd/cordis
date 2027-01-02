@@ -10,10 +10,10 @@ use slice::{SliceRange, append_slice, resolve_slices, slice_stream};
 
 pub use file_ref::{DirEntryRef, DirEntryRefStream, DirRef, EntryRef, FileRef, OpenedFile, WriteSource};
 pub use temp::{PersistError, TempDir, TempFile, TempFileBuilder};
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) use walk::resolve_global_gitignore_path;
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) use walk::{AncestorIgnoreLayer, MAX_GITIGNORE_BYTES, WalkBackend, WalkDriver, WalkSymTarget, parse_gitdir_file};
+pub(crate) use walk::{AncestorIgnoreLayer, AncestorIgnoreReader, AncestorStep, MAX_GITIGNORE_BYTES, WalkBackend, WalkDriver, WalkSymTarget, collect_ancestor_ignores, parse_gitdir_file};
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) use walk::{GitignoreLayer, IgnoreChain, IgnoreScope, resolve_global_gitignore_path};
 
 use crate::{
   AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext,
@@ -27,6 +27,7 @@ use crate::{
     percent_decode_segment, push_encoded_path, resolve_path, split_parent_leaf, strip_trailing_slash,
   },
 };
+use arc_swap::ArcSwap;
 use cordis_core::{
   Scoped, Service,
   lock::{read, write},
@@ -81,7 +82,7 @@ fn fast_parent_prefix(url: &Url) -> Option<&str> {
 pub(super) fn has_dir_slash(url: &Url) -> bool {
   is_hierarchical(url) && url.path().ends_with('/')
 }
-pub(super) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
+pub(crate) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
   let b = name.as_bytes();
   ensure(!b.is_empty() && b != b"." && b != b".." && !b.contains(&b'/'), || inv_path(dir, format!("invalid segment: {name:?}")))?;
   if dir.scheme() == "file" && is_windows_drive_pipe(b) {
@@ -150,6 +151,7 @@ impl Drop for MountGuard {
       {
         let mut st = write(&fs.inner.state);
         st.mounts.remove(&self.prefix);
+        fs.inner.mounts.store(Arc::new(st.mounts.clone()));
         fs.inner.mount_generation.fetch_add(1, Ordering::Release);
       }
       fs.reroute_watchers();
@@ -224,6 +226,7 @@ struct FsInner {
   instance_id: u64,
   mount_generation: AtomicU64,
   base_url: Option<Url>,
+  mounts: ArcSwap<UrlPrefixTrie<Mount>>,
   state: RwLock<FsState>,
 }
 #[derive(Clone)]
@@ -356,7 +359,11 @@ impl Fs {
   fn from_base(base_url: Option<Url>) -> Self {
     let st = FsState { next_mount_id: 1, next_watcher_id: 1, max_watchers: None, mounts: UrlPrefixTrie::default(), watchers: HashMap::new() };
     let instance_id = NEXT_FS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-    Self { inner: Arc::new(FsInner { instance_id, mount_generation: AtomicU64::new(0), base_url, state: RwLock::new(st) }), base_url: None, policy: None }
+    Self {
+      inner: Arc::new(FsInner { instance_id, mount_generation: AtomicU64::new(0), base_url, mounts: ArcSwap::from_pointee(UrlPrefixTrie::default()), state: RwLock::new(st) }),
+      base_url: None,
+      policy: None,
+    }
   }
   #[inline]
   pub fn cache_identity(&self) -> (u64, u64) {
@@ -392,10 +399,11 @@ impl Fs {
     s.inner().with_intercept(s.resolve_intercept())
   }
   fn match_mount(&self, url: &Url) -> Option<Mount> {
-    match_mount_ref(&read(&self.inner.state).mounts, url).cloned()
+    let mounts = self.inner.mounts.load();
+    match_mount_ref(&mounts, url).cloned()
   }
   pub(super) fn has_submounts(&self, url: &Url) -> bool {
-    read(&self.inner.state).mounts.has_descendant(url)
+    self.inner.mounts.load().has_descendant(url)
   }
   fn route(&self, url: &Url) -> FsResult<Mount> {
     self.match_mount(url).ok_or_else(|| fserr(FsErrorCode::NoProvider, url, format!("no provider for {url}")))
@@ -415,7 +423,7 @@ impl Fs {
     Ok((self.route(from)?, self.route(to)?))
   }
   fn has_nested_mount(&self, dir: &Url) -> bool {
-    read(&self.inner.state).mounts.has_descendant_prefix(dir.as_str())
+    self.inner.mounts.load().has_descendant_prefix(dir.as_str())
   }
   fn redact_err(&self, err: FsError, req: &Url, perm: FsPermissionSet, op: &str) -> FsError {
     redact_err_any(self.policy.as_deref(), err, &[(req, perm)], op)

@@ -132,6 +132,16 @@ impl WatchRefSet {
     best.map(Path::to_path_buf)
   }
 
+  pub(super) fn widest_strict_recursive_confine_root_for(&self, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<&Path> = None;
+    self.trie.visit_ancestors(path, |n, is_exact| {
+      if !is_exact {
+        best = Self::wider_path(best, n.rec_confs.widest());
+      }
+    });
+    best.map(Path::to_path_buf)
+  }
+
   #[cfg(target_os = "linux")]
   pub(super) fn widest_recursive_confine_root_for(&self, path: &Path) -> Option<PathBuf> {
     let mut best: Option<&Path> = None;
@@ -211,11 +221,7 @@ impl WatchRefSet {
         if let Some(node) = self.trie.get_mut(root) {
           node.recursive = false;
           if let Some(conf) = confine_root {
-            if recursive {
-              node.rec_confs.remove(conf);
-            } else {
-              node.direct_confs.remove(conf);
-            }
+            node.rec_confs.remove(conf);
           }
         }
       }
