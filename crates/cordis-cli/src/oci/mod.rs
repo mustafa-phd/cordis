@@ -198,17 +198,18 @@ pub struct RegistryCredentials {
 }
 
 pub fn normalize_registry_key(raw: &str) -> String {
-  let mut s = raw.trim();
+  let lower = raw.trim().to_ascii_lowercase();
+  let mut s = lower.as_str();
   for prefix in ["https://", "http://"] {
     if let Some(rest) = s.strip_prefix(prefix) {
       s = rest;
+      break;
     }
   }
   if let Some((host, _)) = s.split_once('/') {
     s = host;
   }
-  let lower = s.to_ascii_lowercase();
-  if matches!(lower.as_str(), "index.docker.io" | "docker.io") { DEFAULT_OCI_REGISTRY.to_owned() } else { lower }
+  if matches!(s, "index.docker.io" | "docker.io" | "registry.hub.docker.com") { DEFAULT_OCI_REGISTRY.to_owned() } else { s.to_owned() }
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {

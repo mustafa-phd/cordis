@@ -18,7 +18,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use url::Url;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticWarning {
@@ -47,6 +47,10 @@ pub struct IncludeConfig {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), not(feature = "template")))]
 const TEMPLATE_SERVICE_NAME: &str = "std:template";
+pub const SPEC_SERVICE_NAME: &str = "std:spec";
+const SERVER_SERVICE_NAME: &str = "std:server";
+const HTTP_SERVICE_NAME: &str = "std:http";
+pub(crate) type OciMaterializer = Arc<dyn Fn(Vec<ConfigValue>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<ConfigValue>, String>> + Send>> + Send + Sync>;
 pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> {
   (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten()
 }
@@ -61,8 +65,14 @@ fn group_items(d: &ConfigValue) -> &[ConfigValue] {
 }
 fn normalize_service_alias(name: &str) -> &str {
   match name {
-    "template" => TEMPLATE_SERVICE_NAME,
+    "fs" => Fs::NAME,
     "logger" => LoggerService::NAME,
+    "template" => TEMPLATE_SERVICE_NAME,
+    "server" => SERVER_SERVICE_NAME,
+    "http" => HTTP_SERVICE_NAME,
+    "timer" => "std:timer",
+    "env" => "std:env",
+    "spec" => SPEC_SERVICE_NAME,
     _ => name,
   }
 }
@@ -70,8 +80,14 @@ fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: 
   if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) }
 }
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
-  let env =
-    SpecRuntimeEnv { components, global_realms: Arc::new(Mutex::new(HashMap::new())), wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())), group_path: Vec::new(), fiber_index: None };
+  let env = SpecRuntimeEnv {
+    components,
+    global_realms: Arc::new(Mutex::new(HashMap::new())),
+    wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())),
+    group_path: Vec::new(),
+    fiber_index: None,
+    include: None,
+  };
   Arc::new(move |parent_ctx, decl| spawn_decl_fiber(parent_ctx, decl, &env))
 }
 impl DiagnosticWarning {
@@ -200,12 +216,76 @@ pub struct ComponentMap {
   entries: Arc<Mutex<HashMap<String, CoreComponent>>>,
 }
 #[derive(Clone)]
+pub struct Spec {
+  id: String,
+  name: String,
+  decl: Arc<Mutex<ConfigValue>>,
+  fiber: Fiber,
+  include: Option<Weak<IncludeState>>,
+}
+impl Service for Spec {
+  const NAME: &'static str = SPEC_SERVICE_NAME;
+  type Metadata = ();
+}
+impl Spec {
+  fn new(id: String, name: String, decl: ConfigValue, fiber: Fiber, include: Option<Weak<IncludeState>>) -> Self {
+    Self { id, name, decl: Arc::new(Mutex::new(decl)), fiber, include }
+  }
+  pub fn id(&self) -> &str {
+    &self.id
+  }
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+  pub fn declaration(&self) -> ConfigValue {
+    lock(&self.decl).clone()
+  }
+  pub fn config(&self) -> ConfigValue {
+    lock(&self.decl).get("config").cloned().unwrap_or(ConfigValue::Null)
+  }
+  pub fn disabled(&self) -> bool {
+    is_decl_disabled(&lock(&self.decl))
+  }
+  pub fn fiber(&self) -> &Fiber {
+    &self.fiber
+  }
+  pub fn is_persistent(&self) -> bool {
+    self.include.as_ref().and_then(Weak::upgrade).is_some()
+  }
+  fn set_declaration(&self, decl: ConfigValue) {
+    *lock(&self.decl) = decl;
+  }
+  pub async fn commit_patch(&self, patch: ConfigValue) -> Result<(), IncludeError> {
+    let Some(state) = self.include.as_ref().and_then(Weak::upgrade) else {
+      return Err(IncludeError::InvalidConfig(format!("spec `{}` is not backed by an active Include instance", self.id)));
+    };
+    Include { state }.update(&self.id, patch, None, None).await
+  }
+  pub async fn commit_config(&self, config: ConfigValue) -> Result<(), IncludeError> {
+    let mut obj = cordis_spec::ConfigObject::with_capacity(1);
+    obj.insert("config".to_owned(), config);
+    self.commit_patch(ConfigValue::Object(obj)).await
+  }
+  pub async fn commit_disable(&self, disabled: bool) -> Result<(), IncludeError> {
+    let mut obj = cordis_spec::ConfigObject::with_capacity(1);
+    obj.insert("disabled".to_owned(), ConfigValue::Bool(disabled));
+    self.commit_patch(ConfigValue::Object(obj)).await
+  }
+  pub async fn update(&self, next_decl: ConfigValue) -> Result<(), CoreError> {
+    self.fiber.update(Arc::new(next_decl)).await
+  }
+  pub async fn dispose(&self) -> Result<(), CoreError> {
+    self.fiber.dispose().await
+  }
+}
+#[derive(Clone)]
 struct SpecRuntimeEnv {
   components: ComponentMap,
   global_realms: GlobalRealmMap,
   wasm: WasmSpawnerState,
   group_path: Vec<String>,
   fiber_index: Option<FiberIndex>,
+  include: Option<Weak<IncludeState>>,
 }
 pub(super) type OverlayLayers = [Option<Vec<ConfigValue>>; 3];
 pub(crate) struct PreloadedInclude {
@@ -263,6 +343,7 @@ struct IncludeState {
   reload_tx: tokio::sync::watch::Sender<u64>,
   flush_lock: tokio::sync::Mutex<()>,
   fiber_index: FiberIndex,
+  oci_materializer: Option<OciMaterializer>,
   inner: Mutex<IncludeInner>,
 }
 impl GroupState {

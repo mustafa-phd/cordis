@@ -31,7 +31,8 @@ pub fn normalize_registry_server(raw: Option<&str>) -> Result<String, String> {
   let Some(raw) = raw else {
     return Ok(DEFAULT_OCI_REGISTRY.to_owned());
   };
-  let mut s = raw.trim();
+  let lower_owned = raw.trim().to_ascii_lowercase();
+  let mut s = lower_owned.as_str();
   if s.is_empty() {
     return Err("OCI registry server cannot be empty".to_owned());
   }
@@ -42,14 +43,13 @@ pub fn normalize_registry_server(raw: Option<&str>) -> Result<String, String> {
     }
   }
   s = s.trim_end_matches('/');
-  if let Some(host) = s.strip_suffix("/v1")
-    && host.eq_ignore_ascii_case("index.docker.io")
+  if let Some(host) = s.strip_suffix("/v1").or_else(|| s.strip_suffix("/v2"))
+    && matches!(host, "index.docker.io" | "docker.io" | "registry.hub.docker.com")
   {
     s = host;
   }
-  let lower = s.to_ascii_lowercase();
-  validate_registry_host(&lower).map_err(|e| format!("invalid OCI registry server `{raw}`: {e}"))?;
-  Ok(if matches!(lower.as_str(), "docker.io" | "index.docker.io") { DEFAULT_OCI_REGISTRY.to_owned() } else { lower })
+  validate_registry_host(s).map_err(|e| format!("invalid OCI registry server `{raw}`: {e}"))?;
+  Ok(if matches!(s, "docker.io" | "index.docker.io" | "registry.hub.docker.com") { DEFAULT_OCI_REGISTRY.to_owned() } else { s.to_owned() })
 }
 
 pub fn validate_credential_helper_name(name: &str) -> Result<&str, String> {
@@ -65,6 +65,7 @@ pub(super) struct DockerCredentialConfig {
   creds_store: Option<String>,
   cred_helpers: FxHashMap<String, (String, String)>,
   auths: FxHashMap<String, RegistryCredentials>,
+  auth_keys: FxHashMap<String, Vec<String>>,
 }
 
 enum HelperSelection<'a> {
@@ -117,12 +118,19 @@ fn parse_docker_config_map(root: &Map<String, Value>) -> DockerCredentialConfig 
   }
   if let Some(auths) = root.get("auths").and_then(Value::as_object) {
     for (host, entry) in auths {
-      if let Some(auth_b64) = entry.get("auth").and_then(Value::as_str)
+      let norm = normalize_registry_key(host);
+      let keys = cfg.auth_keys.entry(norm.clone()).or_default();
+      if !keys.iter().any(|k| k == host) {
+        keys.push(host.clone());
+      }
+      if let Some(auth_b64) = entry.get("auth").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(auth_b64.trim())
         && let Ok(pair) = String::from_utf8(decoded)
         && let Some((u, p)) = pair.split_once(':')
       {
-        cfg.auths.insert(normalize_registry_key(host), RegistryCredentials { username: u.to_owned(), password: p.to_owned() });
+        cfg.auths.insert(norm, RegistryCredentials { username: u.to_owned(), password: p.to_owned() });
+      } else if let Some(tok) = entry.get("identitytoken").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.auths.entry(norm).or_insert_with(|| RegistryCredentials { username: String::new(), password: tok.to_owned() });
       }
     }
   }
@@ -215,21 +223,27 @@ async fn helper_get_one(helper: &str, server_key: &str) -> Result<Option<Registr
   Ok(Some(RegistryCredentials { username: parsed.username, password: parsed.secret }))
 }
 
-async fn helper_get(helper: &str, normalized_server: &str, raw_config_key: Option<&str>) -> Result<Option<RegistryCredentials>, String> {
-  if let Some(creds) = helper_get_one(helper, normalized_server).await? {
-    return Ok(Some(creds));
+async fn helper_get(helper: &str, normalized_server: &str, raw_config_key: Option<&str>, extra_keys: &[String]) -> Result<Option<RegistryCredentials>, String> {
+  let mut tried = Vec::with_capacity(2 + extra_keys.len());
+  let mut candidates: Vec<&str> = Vec::with_capacity(3 + extra_keys.len());
+  candidates.push(normalized_server);
+  if let Some(raw_key) = raw_config_key {
+    candidates.push(raw_key);
   }
-  if let Some(raw_key) = raw_config_key
-    && raw_key != normalized_server
-    && let Some(creds) = helper_get_one(helper, raw_key).await?
-  {
-    return Ok(Some(creds));
+  for k in extra_keys {
+    candidates.push(k.as_str());
   }
-  if normalized_server == DEFAULT_OCI_REGISTRY
-    && raw_config_key != Some(DOCKER_HUB_LEGACY_KEY)
-    && let Some(creds) = helper_get_one(helper, DOCKER_HUB_LEGACY_KEY).await?
-  {
-    return Ok(Some(creds));
+  if normalized_server == DEFAULT_OCI_REGISTRY {
+    candidates.push(DOCKER_HUB_LEGACY_KEY);
+  }
+  for cand in candidates {
+    if tried.contains(&cand) {
+      continue;
+    }
+    tried.push(cand);
+    if let Some(creds) = helper_get_one(helper, cand).await? {
+      return Ok(Some(creds));
+    }
   }
   Ok(None)
 }
@@ -259,7 +273,8 @@ pub(super) async fn resolve_stored_credentials(registry: &str, config_path: Opti
   let cfg = load_docker_credential_config(config_path);
   match cfg.select_helper(&key) {
     HelperSelection::Helper(helper, raw_key) => {
-      if let Some(creds) = helper_get(helper, &key, raw_key).await? {
+      let extra = cfg.auth_keys.get(&key).map_or(&[][..], Vec::as_slice);
+      if let Some(creds) = helper_get(helper, &key, raw_key, extra).await? {
         return Ok(Some(creds));
       }
     }
@@ -338,14 +353,22 @@ pub(super) async fn erase_credentials(server: &str, config_path: Option<&Path>) 
   let mut root = read_docker_config_object(&config_path)?;
   let cfg = parse_docker_config_map(&root);
   let helper_used = if let HelperSelection::Helper(helper, raw_key) = cfg.select_helper(server) {
-    helper_erase(helper, server).await?;
-    if let Some(raw_key) = raw_key
-      && raw_key != server
-    {
-      helper_erase(helper, raw_key).await?;
+    let mut erased = Vec::new();
+    let mut keys: Vec<&str> = vec![server];
+    if let Some(raw_key) = raw_key {
+      keys.push(raw_key);
     }
-    if server == DEFAULT_OCI_REGISTRY && raw_key != Some(DOCKER_HUB_LEGACY_KEY) {
-      helper_erase(helper, DOCKER_HUB_LEGACY_KEY).await?;
+    if let Some(extra) = cfg.auth_keys.get(server) {
+      keys.extend(extra.iter().map(String::as_str));
+    }
+    if server == DEFAULT_OCI_REGISTRY {
+      keys.push(DOCKER_HUB_LEGACY_KEY);
+    }
+    for k in keys {
+      if !erased.contains(&k) {
+        erased.push(k);
+        helper_erase(helper, k).await?;
+      }
     }
     Some(helper.to_owned())
   } else {

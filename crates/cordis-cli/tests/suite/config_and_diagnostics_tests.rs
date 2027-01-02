@@ -1547,9 +1547,11 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
 }
 #[test]
 fn feature_table_info_doctor_and_check_diagnostics() {
-  assert_eq!(BUILTIN_SERVICE_FEATURES.len(), 6);
+  assert_eq!(BUILTIN_SERVICE_FEATURES.len(), 8);
   for &(svc, feat, enabled) in &[
     ("@cordisjs/server", "server", cfg!(feature = "server")),
+    ("@cordisjs/server-static", "server", cfg!(feature = "server")),
+    ("@cordisjs/server-acl", "server", cfg!(feature = "server")),
     ("@cordisjs/http", "http", cfg!(feature = "http")),
     ("@cordisjs/timer", "timer", cfg!(feature = "timer")),
     ("@cordisjs/ssr", "ssr", cfg!(feature = "ssr")),

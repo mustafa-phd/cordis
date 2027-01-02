@@ -176,6 +176,12 @@ impl SchemaType {
   pub const fn null() -> Self {
     Self::new(SchemaKind::Null)
   }
+  pub const fn any() -> Self {
+    Self::new(SchemaKind::Any)
+  }
+  pub const fn never() -> Self {
+    Self::new(SchemaKind::Never)
+  }
   pub const fn boolean() -> Self {
     Self::new(SchemaKind::Boolean)
   }
@@ -375,6 +381,8 @@ impl SchemaType {
   pub fn name(&self) -> &'static str {
     match self.kind() {
       SchemaKind::Null => "null",
+      SchemaKind::Any => "any",
+      SchemaKind::Never => "never",
       SchemaKind::Boolean => "boolean",
       SchemaKind::Number { .. } | SchemaKind::Integer { .. } => "number",
       SchemaKind::String { .. } => "string",

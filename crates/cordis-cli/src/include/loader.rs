@@ -3,10 +3,10 @@ use super::*;
 pub(super) type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl Include {
   pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, None, None, (None, HashMap::new(), None)).await
+    Self::start_internal(ctx, fs, config, components, None, None, (None, HashMap::new(), None, None)).await
   }
   pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, (None, HashMap::new(), None)).await
+    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, (None, HashMap::new(), None, None)).await
   }
   fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, OverlayLayers), IncludeError> {
     let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
@@ -21,9 +21,14 @@ impl Include {
   }
   pub(crate) async fn start_with_wasm_loader_and_preloaded(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
-    (manifest_registry, verified_boot, otlp_exporter): (WasmManifestRegistry, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>, Option<cordis_package_wasm::OtlpExporterHandle>),
+    (manifest_registry, verified_boot, otlp_exporter, oci_materializer): (
+      WasmManifestRegistry,
+      HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
+      Option<cordis_package_wasm::OtlpExporterHandle>,
+      Option<OciMaterializer>,
+    ),
   ) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), (Some(manifest_registry), verified_boot, otlp_exporter)).await
+    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), (Some(manifest_registry), verified_boot, otlp_exporter, oci_materializer)).await
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -116,63 +121,65 @@ impl Include {
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
-    (manifest_registry, verified_boot, otlp_exporter): (
+    (manifest_registry, verified_boot, otlp_exporter, oci_materializer): (
       Option<WasmManifestRegistry>,
       HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
       Option<cordis_package_wasm::OtlpExporterHandle>,
+      Option<OciMaterializer>,
     ),
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
     let fiber_index: FiberIndex = Arc::new(Mutex::new(FxHashMap::default()));
-    let (wasm, spawner) = {
-      let base_dir = url.to_file_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-      let loader = match (wasm_loader, base_dir.as_ref()) {
-        (Some(l), Some(d)) if l.module_root().is_none() => Some(l.with_module_root(d.clone())),
-        (l, _) => l,
-      };
-      let registry = Arc::new(manifest_registry.unwrap_or_else(|| WasmManifestRegistry::from_map(config.wasm_manifests)));
-      let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot).with_otlp_exporter(otlp_exporter);
-      let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new(), fiber_index: Some(Arc::clone(&fiber_index)) };
-      let spawner: SpecSpawner = Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env));
-      (wasm, spawner)
+    let base_dir = url.to_file_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let loader = match (wasm_loader, base_dir.as_ref()) {
+      (Some(l), Some(d)) if l.module_root().is_none() => Some(l.with_module_root(d.clone())),
+      (l, _) => l,
     };
-    let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
+    let registry = Arc::new(manifest_registry.unwrap_or_else(|| WasmManifestRegistry::from_map(config.wasm_manifests)));
+    let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot).with_otlp_exporter(otlp_exporter);
+    let env_map = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
     let (reload_tx, _) = tokio::sync::watch::channel(0u64);
-    let inner = IncludeInner {
-      group: Group::with_fiber_index(ctx, spawner, Arc::clone(&fiber_index)),
-      components,
-      wasm,
-      base_items: vec![],
-      base_digest: None,
-      overlay_layers: [None, None, None],
-      overlay_digests: [None; 3],
-      effective_tree: vec![],
-      programmatic_patches: config.patches,
-      patches_dirty: false,
-      env,
-      env_prefix: config.env_prefix,
-      env_separator,
-      cli_overrides: config.cli_overrides,
-      env_dirty: false,
-      revision: 0,
-      cached_digest: None,
-      ledger: IntegrityLedger::new(),
-      watch: None,
-      disposed: false,
-    };
     let include = Self {
-      state: Arc::new(IncludeState {
-        fs,
-        url,
-        overlay_urls,
-        dirty_read: AtomicBool::new(false),
-        watch_notify: Arc::new(tokio::sync::Notify::new()),
-        reload_tx,
-        flush_lock: tokio::sync::Mutex::new(()),
-        fiber_index,
-        inner: Mutex::new(inner),
+      state: Arc::new_cyclic(|weak| {
+        let spec_env =
+          SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new(), fiber_index: Some(Arc::clone(&fiber_index)), include: Some(weak.clone()) };
+        let spawner: SpecSpawner = Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &spec_env));
+        let inner = IncludeInner {
+          group: Group::with_fiber_index(ctx, spawner, Arc::clone(&fiber_index)),
+          components,
+          wasm,
+          base_items: vec![],
+          base_digest: None,
+          overlay_layers: [None, None, None],
+          overlay_digests: [None; 3],
+          effective_tree: vec![],
+          programmatic_patches: config.patches,
+          patches_dirty: false,
+          env: env_map,
+          env_prefix: config.env_prefix,
+          env_separator,
+          cli_overrides: config.cli_overrides,
+          env_dirty: false,
+          revision: 0,
+          cached_digest: None,
+          ledger: IntegrityLedger::new(),
+          watch: None,
+          disposed: false,
+        };
+        IncludeState {
+          fs,
+          url,
+          overlay_urls,
+          dirty_read: AtomicBool::new(false),
+          watch_notify: Arc::new(tokio::sync::Notify::new()),
+          reload_tx,
+          flush_lock: tokio::sync::Mutex::new(()),
+          fiber_index,
+          oci_materializer,
+          inner: Mutex::new(inner),
+        }
       }),
     };
     if config.watch {
@@ -247,12 +254,19 @@ impl Include {
     const MAX_RECONCILE_RETRIES: usize = 16;
     let active_layers = Self::active_overlay_layers(overlay_layers);
     for _ in 0..MAX_RECONCILE_RETRIES {
-      let (revision, staged, components, wasm_ctx) = {
+      let (revision, next_raw) = {
         let i = lock(&self.state.inner);
         let false = i.disposed else { return Ok(()) };
         let patches = programmatic_patches.unwrap_or(&i.programmatic_patches);
         let next = resolve_effective_tree(base_items, &active_layers, patches, i.env.as_ref(), i.env_prefix.as_deref(), &i.env_separator, &i.cli_overrides)?;
-        (i.revision, validate_and_diff(&i.effective_tree, next, &i.components)?, i.components.clone(), i.wasm.clone())
+        (i.revision, next)
+      };
+      let next = if let Some(ref materializer) = self.state.oci_materializer { materializer(next_raw).await.map_err(|e| IncludeError::Host(HostError::new("OCI_PULL_FAILED", e)))? } else { next_raw };
+      let (staged, components, wasm_ctx) = {
+        let i = lock(&self.state.inner);
+        let false = i.disposed else { return Ok(()) };
+        let true = i.revision == revision else { continue };
+        (validate_and_diff(&i.effective_tree, next, &i.components)?, i.components.clone(), i.wasm.clone())
       };
       let false = self.finish_reconcile(revision, staged, components, wasm_ctx, digest).await? else { return Ok(()) };
     }

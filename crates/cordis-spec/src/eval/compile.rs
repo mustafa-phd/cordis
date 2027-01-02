@@ -160,10 +160,25 @@ impl CompiledSchema {
   fn eval_kind_mask(&self, i: usize, masks: &[u8]) -> u8 {
     match self.nodes[i] {
       CompiledNode::Null => 1,
+      CompiledNode::Any => 63,
+      CompiledNode::Never => 0,
       CompiledNode::Boolean => 2,
-      CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4,
+      CompiledNode::Integer32(..) => 4,
+      CompiledNode::Integer(ix) => 4 | if self.integers[ix as usize].2.is_some_and(|s| s <= 0) { MASK_FATAL } else { 0 },
+      CompiledNode::Number(nx) => {
+        let num = self.numbers[nx as usize];
+        let bad = ((num.flags & NUM_MIN) != 0 && num.min.is_nan()) || ((num.flags & NUM_MAX) != 0 && num.max.is_nan()) || (num.mult != NO_IDX && self.mults[num.mult as usize].int_mult.is_none());
+        4 | if bad { MASK_FATAL } else { 0 }
+      }
       CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_) => 8,
-      CompiledNode::Tuple(_) => 16,
+      CompiledNode::Tuple(tid) => {
+        let c = self.tuples[tid as usize].contains;
+        let bad = c != NO_IDX && {
+          let (_, min, max) = self.tuple_contains[c as usize];
+          min > max
+        };
+        16 | if bad { MASK_FATAL } else { 0 }
+      }
       CompiledNode::Object(..) => 32,
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
@@ -425,6 +440,8 @@ impl CompiledSchema {
     let coerce = schema.is_coercing();
     let (node, flags) = match schema.kind() {
       SchemaKind::Null => (CompiledNode::Null, 0),
+      SchemaKind::Any => (CompiledNode::Any, 0),
+      SchemaKind::Never => (CompiledNode::Never, 0),
       SchemaKind::Boolean => (CompiledNode::Boolean, 0),
       SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let pick = |incl: Option<f64>, excl: Option<f64>, hb: u8, eb: u8, is_min: bool| match (incl, excl) {

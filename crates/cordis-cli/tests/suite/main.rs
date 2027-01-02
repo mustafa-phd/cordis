@@ -19,6 +19,8 @@ mod hmr_and_bridges_tests;
 #[cfg(all(feature = "http", feature = "json", not(target_arch = "wasm32")))]
 mod oci_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod parity_and_security_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod run_wasm_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime_and_supervisor_tests;

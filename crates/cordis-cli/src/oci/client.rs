@@ -32,6 +32,21 @@ fn oci_manifest_sidecar_path(wasm_path: &Path) -> PathBuf {
   cordis_integrity::sidecar_path_for(wasm_path, "postcard")
 }
 
+fn oci_manifest_sidecar_candidates(wasm_path: &Path) -> [PathBuf; 3] {
+  let primary = oci_manifest_sidecar_path(wasm_path);
+  let stem_sidecar = wasm_path.with_extension("manifest.postcard");
+  let legacy_bin = cordis_integrity::sidecar_path_for(wasm_path, "manifest.bin");
+  [primary, stem_sidecar, legacy_bin]
+}
+
+fn remove_stale_sidecar(path: &Path, label: &str) -> Result<(), String> {
+  match std::fs::remove_file(path) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(format!("failed to remove stale {label} `{}`: {e}", path.display())),
+  }
+}
+
 const MAX_OCI_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
 const MAX_OCI_REDIRECT_HOPS: usize = 10;
@@ -356,14 +371,18 @@ impl OciClient {
               qp.append_pair("scope", sc);
             }
           }
-          let basic = if self.is_trusted_auth_realm(&token_url) { self.basic_auth_header() } else { None };
-          let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, basic.as_deref()).await?;
+          let token_auth = if self.is_trusted_auth_realm(&token_url) { self.basic_auth_header().or_else(|| self.static_token.as_ref().map(|tok| format!("Bearer {tok}"))) } else { None };
+          let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, token_auth.as_deref()).await?;
           if !tok_resp.is_success() {
             return Err(format!("OCI token exchange at `{realm}` failed with HTTP {}", tok_resp.status));
           }
           let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
           let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
-          let token = tok_json.token.or(tok_json.access_token).ok_or_else(|| "OCI token response missing `token` / `access_token`".to_owned())?;
+          let token = tok_json
+            .token
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| tok_json.access_token.filter(|t| !t.trim().is_empty()))
+            .ok_or_else(|| "OCI token response missing non-empty `token` / `access_token`".to_owned())?;
           let new_cached = CachedBearer { token: token.clone(), realm, service, scope };
           let mut cache = self.cached_bearer.write().await;
           let keep_existing = cache.as_ref().is_some_and(|existing| {
@@ -385,6 +404,9 @@ impl OciClient {
     let Some(retry_auth) = retry_auth else {
       return Ok(resp);
     };
+    if auth.as_deref() == Some(retry_auth.as_str()) {
+      return Ok(resp);
+    }
     self.send_once(method, url, headers, body, max_bytes, Some(&retry_auth)).await
   }
 
@@ -429,7 +451,11 @@ impl OciClient {
     }
     let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
     let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
-    let token = tok_json.token.or(tok_json.access_token).ok_or_else(|| "OCI token response missing `token` / `access_token`".to_owned())?;
+    let token = tok_json
+      .token
+      .filter(|t| !t.trim().is_empty())
+      .or_else(|| tok_json.access_token.filter(|t| !t.trim().is_empty()))
+      .ok_or_else(|| "OCI token response missing non-empty `token` / `access_token`".to_owned())?;
     let retry_auth = format!("Bearer {token}");
     let retry_resp = self.send_once("GET", &url, &[], None, 64 * 1024, Some(&retry_auth)).await?;
     if !retry_resp.is_success() {
@@ -989,28 +1015,46 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
           create_dir_all_nofollow(parent, None).map_err(|e| format!("failed to create output directory `{}`: {e}", parent.display()))?;
         }
         write_file_atomic(&out_for_write, &wasm_bytes, "pulled wasm component")?;
-        type SidecarWrite = (Option<Bytes>, fn(&Path) -> PathBuf, &'static str);
-        let sidecar_writes: [SidecarWrite; 3] = [
-          (sig_bytes, wasm_signature_sidecar_path, "pulled wasm signature"),
-          (sidecar_manifest_bytes, oci_manifest_sidecar_path, "pulled wasm manifest"),
-          (prov_bytes, wasm_provenance_sidecar_path, "pulled wasm provenance"),
-        ];
         let mut sidecars = Vec::new();
-        for (bytes, path_fn, label) in sidecar_writes {
-          if let Some(bytes) = bytes {
-            let p = path_fn(&out_for_write);
-            write_file_atomic(&p, &bytes, label)?;
-            sidecars.push(p);
+        let sig_path = wasm_signature_sidecar_path(&out_for_write);
+        if let Some(bytes) = sig_bytes {
+          write_file_atomic(&sig_path, &bytes, "pulled wasm signature")?;
+          sidecars.push(sig_path);
+        } else {
+          remove_stale_sidecar(&sig_path, "wasm signature sidecar")?;
+        }
+        let manifest_candidates = oci_manifest_sidecar_candidates(&out_for_write);
+        if let Some(bytes) = sidecar_manifest_bytes {
+          let primary = &manifest_candidates[0];
+          write_file_atomic(primary, &bytes, "pulled wasm manifest")?;
+          sidecars.push(primary.clone());
+          for stale in &manifest_candidates[1..] {
+            if stale != primary {
+              remove_stale_sidecar(stale, "wasm manifest sidecar")?;
+            }
           }
+        } else {
+          for stale in &manifest_candidates {
+            remove_stale_sidecar(stale, "wasm manifest sidecar")?;
+          }
+        }
+        let prov_path = wasm_provenance_sidecar_path(&out_for_write);
+        if let Some(bytes) = prov_bytes {
+          write_file_atomic(&prov_path, &bytes, "pulled wasm provenance")?;
+          sidecars.push(prov_path);
+        } else {
+          remove_stale_sidecar(&prov_path, "wasm provenance sidecar")?;
         }
         let parent_dir = non_empty_parent(&out_for_write).unwrap_or_else(|| Path::new("."));
         for (bytes, fname, label) in
           [(tuf_ts_bytes, TUF_TIMESTAMP_FILENAME, "pulled TUF timestamp"), (tuf_snap_bytes, TUF_SNAPSHOT_FILENAME, "pulled TUF snapshot"), (tuf_tgt_bytes, TUF_TARGETS_FILENAME, "pulled TUF targets")]
         {
+          let p = parent_dir.join(fname);
           if let Some(bytes) = bytes {
-            let p = parent_dir.join(fname);
             write_file_atomic(&p, &bytes, label)?;
             sidecars.push(p);
+          } else {
+            remove_stale_sidecar(&p, label)?;
           }
         }
         Ok(sidecars)

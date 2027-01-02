@@ -29,18 +29,26 @@ fn probe_confined_sidecars(wasm_path: &Path, base_dir: Option<&Path>, canon_base
   let sidecars = read_confined_wasm_sidecars(target, base.as_deref(), crate::MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| e.to_string())?;
   Ok((decode_optional_sidecar(sidecars.manifest_path.as_deref(), sidecars.manifest_bytes.as_deref())?, sidecars.sig_path))
 }
+struct WorkerCapCliGrants<'a> {
+  wasm_inject: &'a [String],
+  env_allow_list: &'a [String],
+  sql_databases: &'a [String],
+  secret_keys: &'a [String],
+}
 pub fn resolve_worker_wasm_capabilities(
   wasm_inject: &[String], env_allow_list: &[String], effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[(Option<String>, WasmPluginManifest)],
 ) -> Result<cordis_package_wasm::WasmCapabilityCeilingPolicy, String> {
-  resolve_worker_wasm_capabilities_with_signed(wasm_inject, env_allow_list, &[], effective_tree, wasm_manifests, verified_sidecars, &HashSet::new())
+  let grants = WorkerCapCliGrants { wasm_inject, env_allow_list, sql_databases: &[], secret_keys: &[] };
+  resolve_worker_wasm_capabilities_with_signed(grants, effective_tree, wasm_manifests, verified_sidecars, &HashSet::new())
 }
 fn resolve_worker_wasm_capabilities_with_signed(
-  wasm_inject: &[String], env_allow_list: &[String], sql_databases: &[String], effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>,
-  verified_sidecars: &[(Option<String>, WasmPluginManifest)], signed_keys: &HashSet<String>,
+  grants: WorkerCapCliGrants<'_>, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[(Option<String>, WasmPluginManifest)],
+  signed_keys: &HashSet<String>,
 ) -> Result<cordis_package_wasm::WasmCapabilityCeilingPolicy, String> {
-  let cli_inject: Vec<String> = wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-  let cli_sql_dbs: Vec<String> = sql_databases.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-  let cli_extra_caps = (!cli_inject.is_empty() || !cli_sql_dbs.is_empty()).then(|| {
+  let cli_inject: Vec<String> = grants.wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+  let cli_sql_dbs: Vec<String> = grants.sql_databases.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+  let cli_secrets: Vec<String> = grants.secret_keys.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+  let cli_extra_caps = (!cli_inject.is_empty() || !cli_sql_dbs.is_empty() || !cli_secrets.is_empty()).then(|| {
     let mut set = cordis_package_wasm::WasmCapabilitySet::deny_all();
     if !cli_inject.is_empty() {
       set = set.with_allowed_inject(cli_inject);
@@ -48,9 +56,12 @@ fn resolve_worker_wasm_capabilities_with_signed(
     if !cli_sql_dbs.is_empty() {
       set = set.with_allowed_sql_databases(cli_sql_dbs);
     }
+    if !cli_secrets.is_empty() {
+      set = set.with_allowed_secrets(cli_secrets.clone()).with_allowed_secret_reveals(cli_secrets);
+    }
     set
   });
-  let env_allow: HashSet<&str> = env_allow_list.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
+  let env_allow: HashSet<&str> = grants.env_allow_list.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
   let verified_keys: HashSet<&str> = verified_sidecars.iter().flat_map(|(dk, sc)| [Some(sc.name.trim()), dk.as_deref().map(str::trim)]).flatten().filter(|k| !k.is_empty()).collect();
   let mut per_plugin: HashMap<String, cordis_package_wasm::WasmCapabilitySet> = HashMap::new();
   let mut merge_for_key = |k: &str, m: &WasmPluginManifest, add_cli: bool| -> Result<(), String> {
@@ -175,9 +186,14 @@ fn load_wasm_dependency_from_path(
   } else {
     None
   };
-  let dep_name = sidecar_manifest.map(|m| m.name.trim()).filter(|n| !n.is_empty()).map_or(name, str::to_owned);
+  if let Some(m) = sidecar_manifest {
+    let sidecar_name = m.name.trim();
+    if !sidecar_name.is_empty() && sidecar_name != name {
+      return Err(format!("wasm dependency `{name}` sidecar manifest declares mismatched name `{sidecar_name}`"));
+    }
+  }
   let expected_blake3 = expected_blake3.or_else(|| sidecar_manifest.and_then(|m| m.expected_blake3.clone()));
-  let mut dep = WasmComponentDependency::new(dep_name, bundle.wasm_bytes);
+  let mut dep = WasmComponentDependency::new(name, bundle.wasm_bytes);
   if let Some(m) = sidecar_manifest {
     dep = dep.with_manifest_digest(cordis_package_wasm::manifest_canonical_digest(m));
   }
@@ -450,7 +466,9 @@ pub(crate) fn prepare_boot_wasm_policy(
   }
   let effective_profile = resolve_worker_wasm_profile(cfg.wasm_profile, effective_tree, wasm_manifests, &sidecar_manifests);
   let flat_manifests = wasm_manifests.to_flat_map();
-  let capabilities = resolve_worker_wasm_capabilities_with_signed(&cfg.wasm_inject, &cfg.env_allow, &cfg.sql_databases, effective_tree, &flat_manifests, &sidecar_manifests, &signed_no_sidecar_keys)?;
+  let secret_keys: Vec<String> = cfg.secrets.iter().map(|(k, _)| k.clone()).collect();
+  let grants = WorkerCapCliGrants { wasm_inject: &cfg.wasm_inject, env_allow_list: &cfg.env_allow, sql_databases: &cfg.sql_databases, secret_keys: &secret_keys };
+  let capabilities = resolve_worker_wasm_capabilities_with_signed(grants, effective_tree, &flat_manifests, &sidecar_manifests, &signed_no_sidecar_keys)?;
   Ok(BootWasmPolicy { effective_profile, capabilities, sidecar_manifests, verified_boot })
 }
 pub(crate) fn build_cli_wasm_inserts(

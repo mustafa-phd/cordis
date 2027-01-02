@@ -4472,9 +4472,9 @@ async fn manifest_bound_signed_wasm_dependencies_verify_and_reject_tampering() {
   let root_path = proj.path().join("root.wasm");
   let root_sidecar = proj.path().join("root.wasm.postcard");
   wr(&root_path, &root_wasm);
-  // Intentionally declare dep name "leaf" (different from sidecar m.name "leaf-pkg") and omit expected_blake3.
-  let root_man = WasmPluginManifest::new("root-plugin").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm"));
-  wr(&root_sidecar, encode_postcard(&root_man).unwrap());
+  // First verify that declaring a mismatched dep name ("leaf" vs sidecar "leaf-pkg") is rejected to prevent identity substitution.
+  let root_man_mismatch = WasmPluginManifest::new("root-plugin").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm"));
+  wr(&root_sidecar, encode_postcard(&root_man_mismatch).unwrap());
   run_sign_wasm(&SignWasmOptions { wasm_path: ps(&root_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&root_sidecar)), ..Default::default() }).unwrap();
   wr(proj.path().join("cordis.yml"), "- id: root-plugin\n  name: ./root.wasm\n");
 
@@ -4501,6 +4501,14 @@ async fn manifest_bound_signed_wasm_dependencies_verify_and_reject_tampering() {
     }
   };
 
+  let mismatch_err = run_with_policy(WasmTrustPolicy::Strict).await.expect_err("mismatched dep identity must be rejected");
+  assert!(mismatch_err.to_string().contains("leaf-pkg"), "unexpected mismatch error: {mismatch_err}");
+
+  // Now declare the matching dep identity ("leaf-pkg") and omit expected_blake3.
+  let root_man = WasmPluginManifest::new("root-plugin").with_dependency(WasmManifestDependency::new("leaf-pkg", "deps/leaf.wasm"));
+  wr(&root_sidecar, encode_postcard(&root_man).unwrap());
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&root_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&root_sidecar)), ..Default::default() }).unwrap();
+
   // 1. Valid manifest-bound signed dependency loads under both AllowUnsigned and Strict.
   assert_eq!(run_with_policy(WasmTrustPolicy::AllowUnsigned).await.expect("AllowUnsigned load"), 42u32.to_le_bytes().to_vec());
   assert_eq!(run_with_policy(WasmTrustPolicy::Strict).await.expect("Strict load"), 42u32.to_le_bytes().to_vec());
@@ -4513,10 +4521,6 @@ async fn manifest_bound_signed_wasm_dependencies_verify_and_reject_tampering() {
   assert!(tampered_err.to_string().to_ascii_lowercase().contains("manifest"), "unexpected tampered error: {tampered_err}");
 
   // 3. Missing dependency sidecar manifest when envelope binds manifest_digest must be rejected.
-  // First verify with matching dep name so the check reaches manifest_digest verification directly.
-  let root_man_match = WasmPluginManifest::new("root-plugin").with_dependency(WasmManifestDependency::new("leaf-pkg", "deps/leaf.wasm"));
-  wr(&root_sidecar, encode_postcard(&root_man_match).unwrap());
-  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&root_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&root_sidecar)), ..Default::default() }).unwrap();
   std::fs::remove_file(&leaf_sidecar).unwrap();
   let missing_err = run_with_policy(WasmTrustPolicy::Strict).await.expect_err("missing dep sidecar must fail");
   assert!(missing_err.to_string().to_ascii_lowercase().contains("manifest"), "unexpected missing sidecar error: {missing_err}");

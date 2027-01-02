@@ -188,7 +188,7 @@ impl NativeRuntime {
       #[cfg(feature = "template")]
       template_registry: Some(template_services.clone()),
     };
-    register_builtin_components_internal(&components, deps, opts.port_fallback, opts.inject_hmr_client);
+    register_builtin_components_internal(&components, deps, opts.port_fallback, opts.inject_hmr_client, Some(Arc::clone(&bridges.live_env)));
     let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
       let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
       let (paths, by_dir) = boot_blocking("env watch target scan", move || Ok(collect_confined_env_watch_targets(&cfg_dir_b, &env_opts_b, &penv_b, &logger_b))).await?;
@@ -212,21 +212,34 @@ impl NativeRuntime {
     )
     .map(|otlp_cfg| cordis_package_wasm::OtlpExporterHandle::start(otlp_cfg).map_err(|e| StartupError::boot(format!("failed to start OTLP exporter: {e}"))))
     .transpose()?;
-    let include = match Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot, otlp_exporter.clone())).await {
-      Ok(include) => include,
-      Err(err) => {
-        let _ = ctx.fiber().dispose().await;
-        bridges.dispose();
-        #[cfg(feature = "http")]
-        if let Some(iso_ctx) = bridges.http_bridge_ctx {
-          let _ = iso_ctx.fiber().dispose().await;
-        }
-        if let Some(exporter) = otlp_exporter {
-          exporter.shutdown().await;
-        }
-        return Err(StartupError::boot(err));
-      }
+    let oci_materializer: crate::include::OciMaterializer = {
+      let (cfg_m, extra_keys_m, base_dir_m, cfg_dir_m) = (config.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone());
+      Arc::new(move |mut tree| {
+        let (cfg_m, extra_keys_m, base_dir_m, cfg_dir_m) = (cfg_m.clone(), extra_keys_m.clone(), base_dir_m.clone(), cfg_dir_m.clone());
+        Box::pin(async move {
+          materialize_declarative_oci_plugins(&mut tree, &cfg_m, &extra_keys_m, &base_dir_m, &cfg_dir_m).await?;
+          Ok(tree)
+        })
+      })
     };
+    let include =
+      match Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot, otlp_exporter.clone(), Some(oci_materializer)))
+        .await
+      {
+        Ok(include) => include,
+        Err(err) => {
+          let _ = ctx.fiber().dispose().await;
+          bridges.dispose();
+          #[cfg(feature = "http")]
+          if let Some(iso_ctx) = bridges.http_bridge_ctx {
+            let _ = iso_ctx.fiber().dispose().await;
+          }
+          if let Some(exporter) = otlp_exporter {
+            exporter.shutdown().await;
+          }
+          return Err(StartupError::boot(err));
+        }
+      };
     if let Err(err) = include.settle().await {
       let _ = include.dispose().await;
       let _ = ctx.fiber().dispose().await;
