@@ -728,3 +728,95 @@ fn tuf_locked_state_conflict_and_symlink_discovery_rejected() {
     assert!(matches!(sym_err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("symlink")), "expected symlink IntegrityMismatch, got: {sym_err:?}");
   }
 }
+
+#[tokio::test]
+async fn tuf_freshness_auto_discovers_sidecars_for_bare_relative_path_with_module_root() {
+  use std::path::Path;
+
+  let fx = TufFixture::new();
+  let dir = TempDir::new("tuf-bare-rel-confined");
+  let state_path = dir.join("tuf-state.postcard");
+  let wasm = build_static_plugin_wasm(b"tuf-bare-rel-confined", b"ev");
+  std::fs::write(dir.join("plugin.wasm"), &wasm).unwrap();
+
+  let bundle = fx.build_bundle("plugin.wasm", &wasm, (1, 1, 1), (9_000, 9_000, 9_000));
+  std::fs::write(dir.join(TUF_TIMESTAMP_FILENAME), &bundle.timestamp_bytes).unwrap();
+  std::fs::write(dir.join(TUF_SNAPSHOT_FILENAME), &bundle.snapshot_bytes).unwrap();
+  std::fs::write(dir.join(TUF_TARGETS_FILENAME), &bundle.targets_bytes).unwrap();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_module_root(dir.path())
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+
+  let compiled = loader.compile(WasmSource::file(Path::new("plugin.wasm")), CompileOptions::default()).await.unwrap().unwrap();
+  assert_eq!(compiled.digest(), blake3_hash(&wasm));
+  assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, 1);
+
+  // Removing targets.postcard in module_root root must reject the partial bundle cleanly.
+  std::fs::remove_file(dir.join(TUF_TARGETS_FILENAME)).unwrap();
+  let err = loader.compile(WasmSource::file(Path::new("plugin.wasm")), CompileOptions::default()).await.err().expect("expected partial bundle error");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("incomplete TUF metadata bundle")), "unexpected error: {err}");
+}
+
+#[tokio::test]
+#[ignore = "worker invoked by tuf_freshness_auto_discovers_sidecars_for_bare_relative_path_without_module_root"]
+async fn tuf_bare_relative_unconfined_worker() {
+  use std::path::Path;
+
+  if std::env::var_os("CORDIS_TUF_BARE_REL_WORKER").is_none() {
+    return;
+  }
+
+  let fx = TufFixture::new();
+  let state_path = Path::new("tuf-state.postcard");
+  let wasm = build_static_plugin_wasm(b"tuf-bare-rel-unconfined", b"ev");
+  std::fs::write(Path::new("plugin.wasm"), &wasm).unwrap();
+
+  let bundle = fx.build_bundle("plugin.wasm", &wasm, (1, 1, 1), (9_000, 9_000, 9_000));
+  std::fs::write(Path::new(TUF_TIMESTAMP_FILENAME), &bundle.timestamp_bytes).unwrap();
+  std::fs::write(Path::new(TUF_SNAPSHOT_FILENAME), &bundle.snapshot_bytes).unwrap();
+  std::fs::write(Path::new(TUF_TARGETS_FILENAME), &bundle.targets_bytes).unwrap();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(state_path))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+
+  let compiled = loader.compile(WasmSource::file(Path::new("plugin.wasm")), CompileOptions::default()).await.unwrap().unwrap();
+  assert_eq!(compiled.digest(), blake3_hash(&wasm));
+  assert_eq!(load_tuf_state(state_path).unwrap().timestamp_version, 1);
+
+  // Removing targets.postcard in cwd must reject the partial bundle cleanly.
+  std::fs::remove_file(Path::new(TUF_TARGETS_FILENAME)).unwrap();
+  let err = loader.compile(WasmSource::file(Path::new("plugin.wasm")), CompileOptions::default()).await.err().expect("expected partial bundle error");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("incomplete TUF metadata bundle")), "unexpected error: {err}");
+}
+
+#[test]
+fn tuf_freshness_auto_discovers_sidecars_for_bare_relative_path_without_module_root() {
+  use std::process::Command;
+
+  let dir = TempDir::new("tuf-bare-rel-unconfined");
+  let exe = std::env::current_exe().expect("resolve current test binary");
+  let output = Command::new(&exe)
+    .current_dir(dir.path())
+    .args(["--exact", "tuf_freshness::tuf_bare_relative_unconfined_worker", "--ignored", "--nocapture"])
+    .env("CORDIS_TUF_BARE_REL_WORKER", "1")
+    .output()
+    .expect("spawn bare relative unconfined TUF worker");
+  assert!(
+    output.status.success(),
+    "bare relative unconfined TUF worker failed ({}):\nstdout:\n{}\nstderr:\n{}",
+    output.status,
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr),
+  );
+}

@@ -345,7 +345,7 @@ impl WasmPluginLoader {
         Some(bundle)
       } else if let Some(dir) = self.tuf_policy.as_deref().and_then(|p| p.metadata_dir.as_deref()) {
         self.discover_tuf_bundle_confined(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
-      } else if let Some(dir) = path.as_deref().and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) {
+      } else if let Some(dir) = path.as_deref().map(cordis_fs::parent_dir_or_dot) {
         self.discover_tuf_bundle_confined(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
       } else {
         None
