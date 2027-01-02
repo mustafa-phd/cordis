@@ -9,7 +9,6 @@ repository.workspace = true
 
 [features]
 default = []
-cron-tz = []
 reclaim-test-hooks = []
 
 [[test]]
@@ -25,7 +24,6 @@ postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-core = { path = "../cordis-core" }
-cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["fs-confinement"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

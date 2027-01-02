@@ -1,6 +1,6 @@
 use crate::common::{adv_ms, clock_now_ms, recv_msg as recv_tick, yield_until};
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, ExclusionCalendar, JobOptions, MisfirePolicy, TimerHandle, TimerSchedule, TimerService};
+use cordis_timer::{CronSchedule, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, JobOptions, MisfirePolicy, TimerHandle, TimerSchedule, TimerService};
 use std::sync::{
   Arc, Mutex,
   atomic::{AtomicUsize, Ordering},
@@ -68,25 +68,7 @@ async fn at_misfire_threshold_fires_within_window_and_skips_past_window() {
     assert_eq!(runs.load(Ordering::Relaxed), 0);
   }
 
-  // 4. Within misfire_threshold still honors ExclusionCalendar and end_at_ms.
-  let now3_ms = clock_now_ms(&root, &timer);
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(now3_ms - 1_000, now3_ms + 2_000).unwrap());
-  let (tx_cal, mut rx_cal) = mpsc::unbounded_channel::<()>();
-  let h_cal = timer
-    .schedule_in(&root, TimerSchedule::At(now3_ms - 50), JobOptions::new().with_misfire(MisfirePolicy::Skip).with_misfire_threshold(threshold).with_exclusion_calendar(cal), move || {
-      let tx = tx_cal.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    })
-    .unwrap();
-  assert_eq!(h_cal.next_run(), Some(now3_ms + 2_000));
-  adv_ms(1_999).await;
-  assert_eq!(rx_cal.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-  adv_ms(1).await;
-  assert_eq!(rx_cal.try_recv(), Ok(()));
-  yield_until(|| !h_cal.is_active(), "calendar-shifted At within threshold completed").await;
-
+  // 4. Within misfire_threshold still honors end_at_ms.
   let now4_ms = clock_now_ms(&root, &timer);
   let h_end =
     timer.schedule_in(&root, TimerSchedule::At(now4_ms - 50), JobOptions::new().with_misfire(MisfirePolicy::Skip).with_misfire_threshold(threshold).with_end_at_ms(now4_ms - 10), || async {}).unwrap();

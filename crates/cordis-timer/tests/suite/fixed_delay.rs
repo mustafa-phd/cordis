@@ -1,8 +1,8 @@
 use crate::common::{adv_ms, clock_now_ms, ms, recv_msg, yield_until};
 use cordis_core::{Context, CoreError};
 use cordis_timer::{
-  CronSchedule, DrainOutcome, ExclusionCalendar, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerFailedEvent, TimerKind,
-  TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService, TimerStartedEvent,
+  CronSchedule, DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerFailedEvent, TimerKind, TimerRemovalReason,
+  TimerRemovedEvent, TimerSchedule, TimerService, TimerStartedEvent,
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -295,45 +295,6 @@ async fn fixed_delay_failure_policy_backoff_and_recovery() {
   assert_eq!(*times.lock().unwrap(), vec![100, 140, 220, 320]);
   assert_eq!(handle.consecutive_failures(), 0);
   assert_eq!(handle.error_count(), 2);
-
-  handle.cancel();
-  root.fiber().dispose().await.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn fixed_delay_exclusion_calendar_skips_blackout_via_next_allowed_ms() {
-  let root = Context::new();
-  let timer = TimerService;
-  let now_ms = clock_now_ms(&root, &timer);
-  // Blackout window from now + 80ms to now + 350ms (exclusive end).
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(now_ms + 80, now_ms + 350).unwrap());
-
-  let runs = Arc::new(Mutex::new(Vec::<i64>::new()));
-  let runs_c = Arc::clone(&runs);
-  let handle = timer
-    .schedule_in_with_context(&root, TimerSchedule::FixedDelay(ms(100)), JobOptions::new().with_exclusion_calendar(cal), move |jctx: JobContext| {
-      let runs_c = Arc::clone(&runs_c);
-      async move {
-        runs_c.lock().unwrap().push(jctx.fire_time_ms());
-      }
-    })
-    .unwrap();
-
-  // Initial candidate is now + 100ms, which falls in [now + 80, now + 350), so next_allowed_ms pushes it to now + 350ms.
-  assert_eq!(handle.next_run(), Some(now_ms + 350));
-
-  adv_ms(349).await;
-  assert!(runs.lock().unwrap().is_empty());
-  adv_ms(1).await;
-  yield_until(|| runs.lock().unwrap().len() == 1, "run 1 after blackout").await;
-
-  // Next run is 100ms after run 1 (now + 450ms).
-  adv_ms(100).await;
-  yield_until(|| runs.lock().unwrap().len() == 2, "run 2").await;
-
-  let fired = runs.lock().unwrap().clone();
-  assert!(fired[0] >= now_ms + 350);
-  assert!(fired[1] >= fired[0] + 100);
 
   handle.cancel();
   root.fiber().dispose().await.unwrap();

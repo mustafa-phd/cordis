@@ -1,6 +1,6 @@
-use crate::common::{adv_ms, clock_now_ms, make_child_context, yield_n};
+use crate::common::{adv_ms, make_child_context, yield_n};
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, DrainOutcome, ExclusionCalendar, JobOptions, MisfirePolicy, TimerSchedule, TimerService};
+use cordis_timer::{CronSchedule, DrainOutcome, JobOptions, MisfirePolicy, TimerSchedule, TimerService};
 use std::sync::{
   Arc,
   atomic::{AtomicUsize, Ordering},
@@ -242,9 +242,8 @@ async fn standby_inflight_completion_with_wait_idle() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn standby_misfire_policies_and_exclusion_calendar_on_resume() {
+async fn standby_misfire_policies_on_resume() {
   let (root, timer) = (Context::new(), TimerService);
-  let base_ms = clock_now_ms(&root, &timer);
 
   // 1. Burst catches up missed ticks; Skip does not burst.
   let burst_runs = Arc::new(AtomicUsize::new(0));
@@ -268,41 +267,20 @@ async fn standby_misfire_policies_and_exclusion_calendar_on_resume() {
     })
     .unwrap();
 
-  // 2. Job with ExclusionCalendar covering [base_ms + 3_000, base_ms + 10_000).
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(base_ms + 3_000, base_ms + 10_000).unwrap());
-  let cal_runs = Arc::new(AtomicUsize::new(0));
-  let c = Arc::clone(&cal_runs);
-  let h_cal = timer
-    .schedule_in(&root, TimerSchedule::After(Duration::from_secs(1)), JobOptions::new().with_exclusion_calendar(cal), move || {
-      let c = Arc::clone(&c);
-      async move {
-        c.fetch_add(1, Ordering::SeqCst);
-      }
-    })
-    .unwrap();
-
   assert!(timer.standby());
-  // Advance 4.5s: 4 ticks overdue for Every(1s); wall clock is now inside [base+3s, base+10s) exclusion window!
+  // Advance 4.5s: 4 ticks overdue for Every(1s).
   adv_ms(4_500).await;
   assert_eq!(burst_runs.load(Ordering::SeqCst), 0);
   assert_eq!(skip_runs.load(Ordering::SeqCst), 0);
-  assert_eq!(cal_runs.load(Ordering::SeqCst), 0);
 
   assert!(timer.resume_all());
   yield_n(16).await;
 
   assert_eq!(burst_runs.load(Ordering::SeqCst), 4, "Burst must catch up all 4 missed ticks on resume");
   assert_eq!(skip_runs.load(Ordering::SeqCst), 1, "Skip must fire once without bursting");
-  assert_eq!(cal_runs.load(Ordering::SeqCst), 0, "calendar job must not fire inside excluded window on resume");
-  assert_eq!(h_cal.next_run(), Some(base_ms + 10_000));
-
-  // Advance past exclusion end -> calendar job fires.
-  adv_ms(5_500).await;
-  assert_eq!(cal_runs.load(Ordering::SeqCst), 1);
 
   h_burst.cancel();
   h_skip.cancel();
-  h_cal.cancel();
   assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
   root.fiber().dispose().await.unwrap();
 }

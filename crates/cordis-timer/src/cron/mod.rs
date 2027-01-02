@@ -5,8 +5,7 @@ mod parse;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{borrow::Cow, fmt, str::FromStr};
 
-pub(crate) const SECS_PER_DAY: i64 = 86_400;
-pub(crate) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
+pub(super) const SECS_PER_DAY: i64 = 86_400;
 pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
 pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
 pub const MAX_CRON_EXPR_BYTES: usize = 1024;
@@ -27,44 +26,16 @@ pub(super) const ALL_24_MASK: u32 = (1u32 << 24) - 1;
 pub(super) const YEAR_MIN: u32 = 1970;
 pub(super) const YEAR_MAX: u32 = 2099;
 
-#[cfg(feature = "cron-tz")]
-pub const MAX_TIMEZONE_BYTES: usize = 128;
-
 pub(super) const MAX_D: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-pub(crate) const CUM_DAYS: [[u16; 12]; 2] = [[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334], [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]];
+pub(super) const CUM_DAYS: [[u16; 12]; 2] = [[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334], [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]];
 
 pub(crate) fn de_bounded_string<'de, const MAX: usize, T: From<String>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
   let s = String::deserialize(d)?;
   (s.len() <= MAX).then(|| T::from(s)).ok_or_else(|| serde::de::Error::custom(format!("string length exceeds maximum of {MAX} bytes")))
 }
 
-pub(crate) fn de_bounded_vec<'de, T: Deserialize<'de>, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<Vec<T>, D::Error> {
-  struct V<T, const MAX: usize>(std::marker::PhantomData<T>);
-  impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for V<T, MAX> {
-    type Value = Vec<T>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "a sequence of at most {MAX} elements")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let hint = seq.size_hint().unwrap_or(0);
-      ensure!(hint <= MAX, serde::de::Error::custom(format!("sequence length {hint} exceeds maximum of {MAX}")));
-      let mut out = Vec::with_capacity(hint.min(64));
-      while let Some(item) = seq.next_element()? {
-        ensure!(out.len() < MAX, serde::de::Error::custom(format!("sequence length exceeds maximum of {MAX}")));
-        out.push(item);
-      }
-      Ok(out)
-    }
-  }
-  d.deserialize_seq(V::<T, MAX>(std::marker::PhantomData))
-}
-
-pub(crate) fn check_utc_offset(off: i32) -> Result<i32, CronError> {
+fn check_utc_offset(off: i32) -> Result<i32, CronError> {
   (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then_some(off).ok_or_else(|| CronError(format!("UTC offset {off}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")))
-}
-
-pub(crate) fn cron_err(msg: String) -> CronError {
-  CronError(msg)
 }
 
 define_string_error!(
@@ -96,9 +67,6 @@ impl fmt::Debug for ExprText {
   }
 }
 
-#[cfg(feature = "cron-tz")]
-pub use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, IanaZone};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CronMasks {
   pub(super) second: u64,
@@ -126,26 +94,14 @@ pub struct CronSchedule {
   // [0; 3] means unconstrained (`*`), otherwise bit (year - 1970) in 1970..=2099
   pub(super) year: [u64; 3],
   pub(super) f: CronFastPath,
-  #[cfg(not(feature = "cron-tz"))]
   pub(super) utc_offset_secs: i32,
-  #[cfg(feature = "cron-tz")]
-  pub(super) timezone: CronTimeZone,
-  #[cfg(feature = "cron-tz")]
-  pub(super) dst_policy: DstPolicy,
   pub(super) expression: ExprText,
 }
 
 impl CronSchedule {
   pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
     let mut s = Self::parse(expr)?;
-    #[cfg(feature = "cron-tz")]
-    {
-      s.timezone = CronTimeZone::fixed_offset(utc_offset_secs)?;
-    }
-    #[cfg(not(feature = "cron-tz"))]
-    {
-      s.utc_offset_secs = check_utc_offset(utc_offset_secs)?;
-    }
+    s.utc_offset_secs = check_utc_offset(utc_offset_secs)?;
     Ok(s)
   }
 
@@ -153,46 +109,8 @@ impl CronSchedule {
     self.expression.as_str()
   }
 
-  #[cfg(not(feature = "cron-tz"))]
   pub const fn utc_offset_secs(&self) -> i32 {
     self.utc_offset_secs
-  }
-}
-
-impl_into_custom_trigger!(CronSchedule);
-
-impl crate::trigger::Trigger for CronSchedule {
-  fn next_fire_ms(&self, ctx: &crate::trigger::TriggerContext) -> Option<i64> {
-    self.next_utc_millis_after(ctx.last_scheduled_ms.unwrap_or_else(|| ctx.now_ms.saturating_sub(1)))
-  }
-
-  impl_apply_timezone_options!();
-}
-
-#[cfg(feature = "cron-tz")]
-impl CronSchedule {
-  pub fn parse_with_timezone(expr: &str, timezone: CronTimeZone) -> Result<Self, CronError> {
-    Self::parse(expr)?.with_timezone(timezone)
-  }
-  pub fn parse_in_timezone(expr: &str, tz: &str) -> Result<Self, CronError> {
-    Self::parse_with_timezone(expr, CronTimeZone::parse(tz)?)
-  }
-  pub fn with_timezone(mut self, timezone: CronTimeZone) -> Result<Self, CronError> {
-    self.timezone = timezone.validate()?;
-    Ok(self)
-  }
-  pub const fn with_dst_policy(mut self, dst_policy: DstPolicy) -> Self {
-    self.dst_policy = dst_policy;
-    self
-  }
-  pub const fn timezone(&self) -> &CronTimeZone {
-    &self.timezone
-  }
-  pub const fn dst_policy(&self) -> DstPolicy {
-    self.dst_policy
-  }
-  pub fn utc_offset_secs(&self) -> i32 {
-    self.timezone.std_offset_secs()
   }
 }
 
@@ -210,43 +128,22 @@ impl fmt::Display for CronSchedule {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Wire<'a, #[cfg(feature = "cron-tz")] T> {
+struct Wire<'a> {
   #[serde(deserialize_with = "de_bounded_string::<MAX_CRON_EXPR_BYTES, _, _>")]
   expression: Cow<'a, str>,
-  #[cfg(feature = "cron-tz")]
-  timezone: T,
-  #[cfg(feature = "cron-tz")]
-  dst_policy: DstPolicy,
-  #[cfg(not(feature = "cron-tz"))]
   utc_offset_secs: i32,
 }
 
 impl Serialize for CronSchedule {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    Wire {
-      expression: Cow::Borrowed(self.expression.as_str()),
-      #[cfg(feature = "cron-tz")]
-      timezone: &self.timezone,
-      #[cfg(feature = "cron-tz")]
-      dst_policy: self.dst_policy,
-      #[cfg(not(feature = "cron-tz"))]
-      utc_offset_secs: self.utc_offset_secs,
-    }
-    .serialize(s)
+    Wire { expression: Cow::Borrowed(self.expression.as_str()), utc_offset_secs: self.utc_offset_secs }.serialize(s)
   }
 }
 
 impl<'de> Deserialize<'de> for CronSchedule {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    #[cfg(feature = "cron-tz")]
-    let w = Wire::<CronTimeZone>::deserialize(d)?;
-    #[cfg(not(feature = "cron-tz"))]
     let w = Wire::deserialize(d)?;
-    #[cfg(feature = "cron-tz")]
-    let res = Self::parse_with_timezone(&w.expression, w.timezone).map(|s| s.with_dst_policy(w.dst_policy));
-    #[cfg(not(feature = "cron-tz"))]
-    let res = Self::parse_with_offset(&w.expression, w.utc_offset_secs);
-    res.map_err(serde::de::Error::custom)
+    Self::parse_with_offset(&w.expression, w.utc_offset_secs).map_err(serde::de::Error::custom)
   }
 }
 

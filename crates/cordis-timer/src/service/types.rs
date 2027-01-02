@@ -2,9 +2,7 @@ use super::handle::{FLAG_CANCELLED, FLAG_REMOVAL_EMITTED, JobState};
 use super::scheduler::{Scheduler, Shard};
 #[cfg(doc)]
 use super::{TimerHandle, TimerService};
-use crate::{CronSchedule, CustomTrigger, ExclusionCalendar};
-#[cfg(feature = "cron-tz")]
-use crate::{CronTimeZone, DstPolicy};
+use crate::CronSchedule;
 use cordis_core::Context;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -78,6 +76,7 @@ pub enum TimerKind {
   Cron = 2,
   At = 3,
   FixedDelay = 4,
+  #[doc(hidden)]
   Custom = 5,
 }
 /// Policy controlling how repeating timers handle overdue ticks after a slow run or runtime pause.
@@ -168,6 +167,8 @@ pub enum OverlapPolicy {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct JobOptions {
   pub name: Option<String>,
+  /// When `true` and `name` is set, atomically cancels and replaces any active job with the same name.
+  pub replace_existing: bool,
   pub group: Option<String>,
   pub max_runs: Option<u64>,
   pub start_at_ms: Option<i64>,
@@ -181,10 +182,6 @@ pub struct JobOptions {
   pub jitter: Option<Duration>,
   /// Optional delay before the first firing of a repeating `Every` or `FixedDelay` timer (e.g. `Duration::ZERO` to fire immediately).
   pub initial_delay: Option<Duration>,
-  #[cfg(feature = "cron-tz")]
-  pub timezone: Option<CronTimeZone>,
-  #[cfg(feature = "cron-tz")]
-  pub dst_policy: Option<DstPolicy>,
   pub failure_policy: Option<FailurePolicy>,
   /// Optional bounded per-occurrence retry policy with exponential backoff for transient errors, panics, or timeouts.
   pub retry_policy: Option<RetryPolicy>,
@@ -199,8 +196,6 @@ pub struct JobOptions {
   pub max_pending_triggers: Option<u32>,
   /// Maximum queued overlapping scheduled ticks permitted for [`OverlapPolicy::BufferAll`] jobs (defaults to [`DEFAULT_MAX_BUFFERED_RUNS`]).
   pub max_buffered_runs: Option<usize>,
-  /// Optional immutable exclusion calendar defining blocked weekdays, holidays, daily blackout windows, maintenance ranges, or cron rules.
-  pub exclusion_calendar: Option<Arc<ExclusionCalendar>>,
 }
 macro_rules! job_option_setters {
   ($( $(#[$meta:meta])* $fn_name:ident => $field:ident : into $ty:ty ),* $(,)?) => {
@@ -213,6 +208,11 @@ macro_rules! job_option_setters {
 impl JobOptions {
   pub fn new() -> Self {
     Self::default()
+  }
+  /// Sets whether scheduling a named job atomically cancels and replaces any active job with the same name.
+  pub fn with_replace_existing(mut self, replace_existing: bool) -> Self {
+    self.replace_existing = replace_existing;
+    self
   }
   job_option_setters!(with_name => name: into String, with_group => group: into String);
   job_option_setters!(
@@ -234,11 +234,6 @@ impl JobOptions {
     with_max_concurrent_runs => max_concurrent_runs: usize,
     with_max_pending_triggers => max_pending_triggers: u32,
     with_max_buffered_runs => max_buffered_runs: usize,
-    with_exclusion_calendar => exclusion_calendar: Arc<ExclusionCalendar>,
-    #[cfg(feature = "cron-tz")]
-    with_timezone => timezone: CronTimeZone,
-    #[cfg(feature = "cron-tz")]
-    with_dst_policy => dst_policy: DstPolicy,
   );
 }
 /// Partial live update applied in place to an active scheduled job's options.
@@ -247,7 +242,6 @@ impl JobOptions {
 /// replaces the option; `Some(None)` clears an optional setting back to its default.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct JobOptionsUpdate {
-  pub exclusion_calendar: Option<Option<Arc<ExclusionCalendar>>>,
   pub jitter: Option<Option<Duration>>,
   pub overlap: Option<OverlapPolicy>,
   pub end_at_ms: Option<Option<i64>>,
@@ -270,7 +264,6 @@ impl JobOptionsUpdate {
     Self::default()
   }
   job_option_setters!(
-    with_exclusion_calendar => exclusion_calendar: Option<Arc<ExclusionCalendar>>,
     with_jitter => jitter: Option<Duration>,
     with_overlap => overlap: OverlapPolicy,
     with_end_at_ms => end_at_ms: Option<i64>,
@@ -297,7 +290,6 @@ impl JobOptionsUpdate {
     }
     apply_fields!(
       opt: [
-        exclusion_calendar,
         jitter,
         end_at_ms,
         max_consecutive_failures,
@@ -325,7 +317,6 @@ pub enum TimerSchedule {
   Cron(CronSchedule),
   At(i64),
   FixedDelay(Duration),
-  Custom(CustomTrigger),
 }
 /// Error returned when scheduling or rescheduling a timer job fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,13 +327,10 @@ pub enum ScheduleError {
   InactiveContext,
   RuntimeUnavailable,
   UnsupportedReschedule,
-  #[cfg(feature = "cron-tz")]
-  InvalidTimezone,
   InvalidFailurePolicy,
   InvalidRetryPolicy,
   InvalidOverlapPolicy,
   InvalidConcurrencyLimit,
-  InvalidCalendar,
   Draining,
 }
 impl fmt::Display for ScheduleError {
@@ -354,13 +342,10 @@ impl fmt::Display for ScheduleError {
       Self::InactiveContext => "cannot schedule timer on an inactive, aborted, or stale context",
       Self::RuntimeUnavailable => "no active Tokio runtime is available",
       Self::UnsupportedReschedule => "timer job cannot be rescheduled with the requested schedule",
-      #[cfg(feature = "cron-tz")]
-      Self::InvalidTimezone => "invalid timer timezone configuration",
       Self::InvalidFailurePolicy => "invalid timer failure policy configuration",
       Self::InvalidRetryPolicy => "invalid timer retry policy configuration",
       Self::InvalidOverlapPolicy => "invalid timer overlap policy: fixed-delay jobs require serial execution (Skip, BufferOne, or BufferAll)",
       Self::InvalidConcurrencyLimit => "invalid timer concurrency, buffer, or pending trigger limit: value must be greater than zero",
-      Self::InvalidCalendar => "invalid timer exclusion calendar configuration",
       Self::Draining => "timer scheduler is draining and not accepting new jobs",
     })
   }

@@ -9,8 +9,7 @@ use task::validate_job_options;
 pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_options};
 
 use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobState, TimerHandle, VirtualClock, wait_until};
-use super::types::{DrainOutcome, JobOptions, MisfireNotice, ScheduleError, TimerRemovalReason, emit_misfired, emit_removed};
-use crate::{CronSchedule, CustomTrigger};
+use super::types::{DrainOutcome, MisfireNotice, TimerRemovalReason, emit_misfired, emit_removed};
 use cordis_core::lock::{lock, try_lock};
 use cordis_core::{AbortSubscription, CachePadded, Context, FastMap, FiberState};
 use std::cell::{Cell, RefCell};
@@ -364,7 +363,6 @@ pub(super) enum NextSchedule {
   None,
   Delay(Duration, Option<Instant>),
   Cursor(i64),
-  CustomTarget(i64),
 }
 fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duration) {
   if delay <= MAX_SLEEP_CHUNK {
@@ -889,40 +887,5 @@ pub(super) fn collect_active_list_into(out: &mut Vec<TimerHandle>, slots: &[Slot
   while let Some(Slot::Occupied(j)) = (cur != NONE_SLOT).then(|| slots.get(cur as usize)).flatten() {
     (if single_fiber { !j.state.has_flag(FLAG_CANCELLED | FLAG_FINISHED) } else { j.state.is_active() }).then(|| out.push(TimerHandle(Some(Arc::clone(&j.state)))));
     cur = j.list_links[list].next;
-  }
-}
-
-pub(super) fn apply_cron_options(cron: CronSchedule, opts: Option<&JobOptions>) -> Result<CronSchedule, ScheduleError> {
-  #[cfg(feature = "cron-tz")]
-  {
-    let mut cron = cron;
-    if let Some(o) = opts {
-      if let Some(tz) = o.timezone.clone() {
-        cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
-      }
-      if let Some(p) = o.dst_policy {
-        cron = cron.with_dst_policy(p);
-      }
-    }
-    Ok(cron)
-  }
-  #[cfg(not(feature = "cron-tz"))]
-  {
-    let _ = opts;
-    Ok(cron)
-  }
-}
-
-pub(super) fn apply_custom_options(trigger: CustomTrigger, opts: Option<&JobOptions>) -> Result<CustomTrigger, ScheduleError> {
-  #[cfg(feature = "cron-tz")]
-  {
-    let Some(o) = opts else { return Ok(trigger) };
-    ret_if!(o.timezone.is_none() && o.dst_policy.is_none(), Ok(trigger));
-    trigger.apply_timezone_options(o.timezone.as_ref(), o.dst_policy).map_err(|_| ScheduleError::InvalidTimezone)
-  }
-  #[cfg(not(feature = "cron-tz"))]
-  {
-    let _ = opts;
-    Ok(trigger)
   }
 }

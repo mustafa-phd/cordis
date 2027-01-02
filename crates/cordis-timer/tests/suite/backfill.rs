@@ -5,24 +5,23 @@ use std::sync::{
 use std::time::Duration;
 
 use cordis_core::Context;
-use cordis_timer::{BackfillRequest, CronSchedule, CustomTrigger, ExclusionCalendar, FnTrigger, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerSchedule, TimerService, TriggerContext};
+use cordis_timer::{BackfillRequest, CronSchedule, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerSchedule, TimerService};
 use tokio::sync::Notify;
 
 use crate::common::{utc_ms, yield_until};
 
 #[tokio::test]
-async fn backfill_cron_every_and_custom_replays_deterministic_scheduled_times() {
+async fn backfill_cron_and_every_replays_deterministic_scheduled_times() {
   tokio::time::pause();
   let root = Context::new();
   let timer = TimerService;
 
-  // 1. Cron hourly backfill with ExclusionCalendar skipping 02:00 UTC.
+  // 1. Cron hourly backfill across 00:00..=04:00 UTC.
   let cron = CronSchedule::parse("0 * * * *").unwrap();
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(utc_ms(2025, 1, 1, 2, 0, 0), utc_ms(2025, 1, 1, 2, 59, 59)).unwrap());
   let seen = Arc::new(Mutex::new(Vec::<(i64, bool, bool)>::new()));
   let seen_cl = Arc::clone(&seen);
   let handle = timer
-    .schedule_in_with_context(&root, TimerSchedule::Cron(cron), JobOptions::new().with_exclusion_calendar(cal), move |jctx: JobContext| {
+    .schedule_in_with_context(&root, TimerSchedule::Cron(cron), JobOptions::new(), move |jctx: JobContext| {
       let seen = Arc::clone(&seen_cl);
       async move {
         seen.lock().unwrap().push((jctx.scheduled_fire_time_ms(), jctx.is_backfill(), jctx.is_manual_trigger()));
@@ -33,13 +32,13 @@ async fn backfill_cron_every_and_custom_replays_deterministic_scheduled_times() 
   let start = utc_ms(2025, 1, 1, 0, 0, 0);
   let end = utc_ms(2025, 1, 1, 4, 0, 0);
   let outcome = handle.backfill(BackfillRequest::new(start, end)).unwrap();
-  let expected = vec![utc_ms(2025, 1, 1, 0, 0, 0), utc_ms(2025, 1, 1, 1, 0, 0), utc_ms(2025, 1, 1, 3, 0, 0), utc_ms(2025, 1, 1, 4, 0, 0)];
+  let expected = vec![utc_ms(2025, 1, 1, 0, 0, 0), utc_ms(2025, 1, 1, 1, 0, 0), utc_ms(2025, 1, 1, 2, 0, 0), utc_ms(2025, 1, 1, 3, 0, 0), utc_ms(2025, 1, 1, 4, 0, 0)];
   assert_eq!(outcome.scheduled_times_ms, expected);
-  assert_eq!(outcome.enqueued(), 4);
+  assert_eq!(outcome.enqueued(), 5);
   assert_eq!(outcome.skipped, 0);
   assert!(!outcome.truncated);
 
-  yield_until(|| seen.lock().unwrap().len() == 4, "cron backfill completions").await;
+  yield_until(|| seen.lock().unwrap().len() == 5, "cron backfill completions").await;
   let recorded = seen.lock().unwrap().clone();
   assert_eq!(recorded, expected.into_iter().map(|ts| (ts, true, false)).collect::<Vec<_>>());
   handle.cancel();
@@ -61,25 +60,6 @@ async fn backfill_cron_every_and_custom_replays_deterministic_scheduled_times() 
   yield_until(|| every_seen.lock().unwrap().len() == 4, "every backfill completions").await;
   assert_eq!(*every_seen.lock().unwrap(), vec![1_000_000, 1_010_000, 1_020_000, 1_030_000]);
   every_handle.cancel();
-
-  // 3. Custom trigger backfill: fires every +5_000ms.
-  let custom_seen = Arc::new(Mutex::new(Vec::<i64>::new()));
-  let custom_cl = Arc::clone(&custom_seen);
-  let trigger = CustomTrigger::new(FnTrigger::new(|tctx: &TriggerContext| Some(tctx.last_scheduled_ms.map_or(tctx.now_ms, |last| last + 5_000))));
-  let custom_handle = timer
-    .schedule_in_with_context(&root, TimerSchedule::Custom(trigger), JobOptions::new(), move |jctx: JobContext| {
-      let s = Arc::clone(&custom_cl);
-      async move {
-        assert!(jctx.is_backfill());
-        s.lock().unwrap().push(jctx.scheduled_fire_time_ms());
-      }
-    })
-    .unwrap();
-  let custom_out = custom_handle.backfill(BackfillRequest::new(500_000, 510_000)).unwrap();
-  assert_eq!(custom_out.scheduled_times_ms, vec![500_000, 505_000, 510_000]);
-  yield_until(|| custom_seen.lock().unwrap().len() == 3, "custom backfill completions").await;
-  assert_eq!(*custom_seen.lock().unwrap(), vec![500_000, 505_000, 510_000]);
-  custom_handle.cancel();
 }
 
 #[tokio::test]

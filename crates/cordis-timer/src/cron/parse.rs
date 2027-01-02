@@ -2,8 +2,6 @@ use super::{
   ALL_24_MASK, ALL_60_MASK, ALL_DAYS_WILD, ALL_MONTHS_MASK, CronError, CronFastPath, CronMasks, CronSchedule, DOM_LW, DOM_WILD, DOW_WILD, ExprText, FLAG_ALL_WILD, FLAG_DOM_SIMPLE, FLAG_DOW_ONLY,
   FLAG_EVERY_SEC, FLAG_SINGLE_TOD, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_D, YEAR_MAX, YEAR_MIN, valid_days,
 };
-#[cfg(feature = "cron-tz")]
-use super::{CronTimeZone, DstPolicy};
 
 const F_DOM: u8 = 3;
 const F_MON: u8 = 4;
@@ -147,12 +145,7 @@ impl CronSchedule {
       m: masks,
       year,
       f: CronFastPath { uniform_recip, first_sod: u32::from(first_hour) * 3600 + first_ms, first_ms, uniform_period, flags, first_sec },
-      #[cfg(not(feature = "cron-tz"))]
       utc_offset_secs: 0,
-      #[cfg(feature = "cron-tz")]
-      timezone: CronTimeZone::Utc,
-      #[cfg(feature = "cron-tz")]
-      dst_policy: DstPolicy::default(),
       expression: ExprText::new(trimmed),
     })
   }

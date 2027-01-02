@@ -2,8 +2,8 @@ mod ops;
 use super::driver::driver_loop;
 use super::task::BackfillEntry;
 use super::{
-  DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, MIN_INTERVAL, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatPlan, RepeatSpec, Scheduler, apply_cron_options,
-  apply_custom_options, drop_evicted, is_context_live, validate_job_options,
+  DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, MIN_INTERVAL, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatPlan, RepeatSpec, Scheduler, drop_evicted,
+  is_context_live, validate_job_options,
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobState, NONE_TS, VirtualClock, load_ts};
 use crate::service::types::{
@@ -377,11 +377,11 @@ impl Shard {
       let (_, top) = Self::pause_slot_locked(inner, slot, now);
       return Ok(SlotPlanOutcome { driver_gen: None, should_notify: top && inner.take_notify_token(), evicted: None, misfired: None });
     }
-    let (job_id, mut h_idx, wc_anchored, remaining_delay, next_run_ms, paused, wake_allow_all) = {
+    let (job_id, mut h_idx, remaining_delay, next_run_ms, paused, wake_allow_all) = {
       let Some(job) = inner.get_slot_mut(slot) else { return Ok(SlotPlanOutcome::empty()) };
       let paused = flags & FLAG_PAUSED != 0;
       let wake = new_policy == OverlapPolicy::AllowAll && !paused && matches!(&job.body, JobBody::Repeat(_)) && job.can_dispatch_manual_work(false);
-      (job.state.id, job.heap_index, job.rec_flags & REC_FLAG_WC_ANCHORED != 0, job.remaining_delay, load_ts(&job.state.next_run_ms), paused, wake)
+      (job.state.id, job.heap_index, job.remaining_delay, load_ts(&job.state.next_run_ms), paused, wake)
     };
     let enqueue_allow_all_wake = |inner: &mut ShardInner, dg: Option<u64>, notify: bool| -> (Option<u64>, bool) {
       inner.manual_triggers.push_back(job_id);
@@ -418,8 +418,7 @@ impl Shard {
       pre_dg = dg;
       pre_notify = notify;
     }
-    let cal_changed = update.exclusion_calendar.is_some();
-    let needs_replan = cal_changed || update.jitter.is_some() || update.end_at_ms.is_some() || update.misfire.is_some() || update.misfire_threshold.is_some();
+    let needs_replan = update.jitter.is_some() || update.end_at_ms.is_some() || update.misfire.is_some() || update.misfire_threshold.is_some();
     if !needs_replan {
       if update.priority.is_some() {
         let dl = inner.heap_keys[h_idx as usize].0;
@@ -437,19 +436,15 @@ impl Shard {
         Ok(Ok(rem))
       }
       JobBody::Repeat(rb) => Err(match &rb.spec {
-        RepeatSpec::Every(p) | RepeatSpec::FixedDelay(p) => {
-          if cal_changed && wc_anchored {
-            NextSchedule::Delay(*p, None)
-          } else {
-            let rem = rb
-              .logical_deadline
-              .map(|dl| dl.saturating_duration_since(now))
-              .or_else(|| next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)))
-              .unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
-            NextSchedule::Delay(rem, rb.logical_deadline)
-          }
+        RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_) => {
+          let rem = rb
+            .logical_deadline
+            .map(|dl| dl.saturating_duration_since(now))
+            .or_else(|| next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)))
+            .unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
+          NextSchedule::Delay(rem, rb.logical_deadline)
         }
-        RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
+        RepeatSpec::Cron(..) => NextSchedule::Cursor(now_ms),
       }),
     };
     let mut out = match replan {
@@ -511,7 +506,7 @@ impl Shard {
       }
       JobBody::Repeat(rb) => {
         let keep_rem = (!is_running || matches!(job.state.overlap_policy(), OverlapPolicy::AllowAll | OverlapPolicy::BufferAll))
-          && (matches!(&rb.spec, RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_)) || matches!(&rb.spec, RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts == NONE_TS));
+          && (matches!(&rb.spec, RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_)) || matches!(&rb.spec, RepeatSpec::Cron(_, ts) if *ts == NONE_TS));
         (job.remaining_delay, job.rec_flags) = (keep_rem && h_idx != NONE_SLOT)
           .then(|| inner.heap_keys[h_idx as usize].0.saturating_duration_since(now).saturating_add(job.remaining_delay))
           .map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
@@ -585,16 +580,9 @@ impl Shard {
         (NextSchedule::Delay(d, None), Some(d))
       }
       (JobBody::Repeat(rb), TimerSchedule::Cron(cron)) => {
-        rb.spec = RepeatSpec::Cron(Arc::new(apply_cron_options(cron, opts_snap.as_ref())?), NONE_TS);
+        rb.spec = RepeatSpec::Cron(Arc::new(cron), NONE_TS);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::Cron as u8, Ordering::Release);
-        (NextSchedule::Cursor(now_ms), None)
-      }
-      (JobBody::Repeat(rb), TimerSchedule::Custom(trigger)) => {
-        rb.spec = RepeatSpec::Custom(apply_custom_options(trigger, opts_snap.as_ref())?, NONE_TS);
-        rb.resched_gen = rb.resched_gen.wrapping_add(1);
-        job.state.kind.store(TimerKind::Custom as u8, Ordering::Release);
-        job.state.last_scheduled_ms.store(NONE_TS, Ordering::Release);
         (NextSchedule::Cursor(now_ms), None)
       }
       _ => return Err(ScheduleError::UnsupportedReschedule),
@@ -621,7 +609,7 @@ impl Shard {
     Ok(if is_after {
       let target = match next_sched {
         NextSchedule::Delay(d, _) => Ok(d),
-        NextSchedule::Cursor(ts) | NextSchedule::CustomTarget(ts) => Err(ts),
+        NextSchedule::Cursor(ts) => Err(ts),
         NextSchedule::None => Ok(Duration::ZERO),
       };
       inner.schedule_after_or_evict(self, slot, now, now_ms, target)

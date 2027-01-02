@@ -1,6 +1,6 @@
 use super::{FiberSlotList, GroupSlotList, JobRecord, ListLink, Slot, SlotPlanOutcome, list_link_head, list_unlink};
 use crate::service::handle::{FLAG_CANCELLED, FLAG_COUNTED, FLAG_EVICTED, FLAG_FINISHED, FLAG_STOPPED, JobExtra, JobState, NONE_TS, load_ts};
-use crate::service::scheduler::exec::{apply_start_and_calendar, compute_at_plan, compute_delay_plan, compute_next_repeat_schedule};
+use crate::service::scheduler::exec::{apply_start_and_window, compute_at_plan, compute_delay_plan, compute_next_repeat_schedule};
 use crate::service::scheduler::{
   EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Shard, ShardInner, delay_to_ms, split_sleep_chunk,
@@ -174,7 +174,7 @@ impl ShardInner {
     if let JobBody::Repeat(rb) = &mut job.body {
       rb.buffered_tick = false;
       rb.buffered_ticks.clear();
-      if let RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) = &mut rb.spec {
+      if let RepeatSpec::Cron(_, ts) = &mut rb.spec {
         *ts = NONE_TS;
       }
     }
@@ -324,7 +324,6 @@ impl ShardInner {
         RepeatSpec::Every(_) => TimerKind::Every,
         RepeatSpec::FixedDelay(_) => TimerKind::FixedDelay,
         RepeatSpec::Cron(..) => TimerKind::Cron,
-        RepeatSpec::Custom(..) => TimerKind::Custom,
       },
     };
     let is_wc = body.is_wall_clock(opts.as_ref());
@@ -481,17 +480,13 @@ impl ShardInner {
             let d = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(effective_target.saturating_sub(now_ms).max(0) as u64) };
             (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
           }
-          JobBody::After(_, None) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), false),
+          JobBody::After(_, None) => (realign_window(&j.state, now_ms, wc_anchored, || rem), false),
           JobBody::Repeat(rb) => match &rb.spec {
-            RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts != NONE_TS => {
+            RepeatSpec::Cron(_, ts) if *ts != NONE_TS => {
               let d = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64) };
               (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
             }
-            RepeatSpec::Every(p) if j.state.with_opts(|o| rb.spec.is_wall_clock(Some(o))).unwrap_or(false) => {
-              let p_ms = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0);
-              (realign_window(&j.state, now_ms, wc_anchored, p_ms, || rem), true)
-            }
-            RepeatSpec::FixedDelay(_) if j.state.with_opts(|o| rb.spec.is_wall_clock(Some(o))).unwrap_or(false) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), true),
+            RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_) if j.state.with_opts(|o| rb.spec.is_wall_clock(Some(o))).unwrap_or(false) => (realign_window(&j.state, now_ms, wc_anchored, || rem), true),
             _ => (RealignAction::Keep, false),
           },
         };
@@ -597,7 +592,7 @@ enum RealignAction {
   Evict,
 }
 
-fn realign_window(state: &JobState, now_ms: i64, wc_anchored: bool, period_ms: Option<i64>, rem_dl: impl FnOnce() -> Duration) -> RealignAction {
+fn realign_window(state: &JobState, now_ms: i64, wc_anchored: bool, rem_dl: impl FnOnce() -> Duration) -> RealignAction {
   let Some(opts) = state.opts_cloned() else { return RealignAction::Keep };
   let opts = &opts;
   ret_if!(opts.end_at_ms.is_some_and(|end| now_ms > end), RealignAction::Evict);
@@ -605,19 +600,6 @@ fn realign_window(state: &JobState, now_ms: i64, wc_anchored: bool, period_ms: O
     let Some(mut target) = load_ts(&state.next_run_ms) else { return RealignAction::Keep };
     if let Some(start) = opts.start_at_ms {
       target = target.max(start);
-    }
-    if let Some(cal) = opts.exclusion_calendar.as_deref() {
-      if target <= now_ms && cal.is_excluded_ms(now_ms) {
-        let Some(allowed) = cal.next_allowed_ms(now_ms, opts.end_at_ms) else { return RealignAction::Evict };
-        target = allowed;
-      } else if cal.is_excluded_ms(target) {
-        let allowed = match period_ms {
-          Some(p) => cal.next_allowed_every_ms(target, p, opts.end_at_ms),
-          None => cal.next_allowed_ms(target, opts.end_at_ms),
-        };
-        let Some(allowed) = allowed else { return RealignAction::Evict };
-        target = allowed;
-      }
     }
     ret_if!(opts.end_at_ms.is_some_and(|end| target > end), RealignAction::Evict);
     let delay = Duration::from_millis(target.saturating_sub(now_ms).max(0) as u64);
@@ -627,7 +609,7 @@ fn realign_window(state: &JobState, now_ms: i64, wc_anchored: bool, period_ms: O
   let Some(cand_ms) = delay_to_ms(rem).and_then(|ms| now_ms.checked_add(ms)) else {
     return if opts.end_at_ms.is_some() { RealignAction::Evict } else { RealignAction::Keep };
   };
-  let Some((cand_ms, anchored)) = apply_start_and_calendar(opts, cand_ms, period_ms, !rem.is_zero()) else {
+  let Some((cand_ms, anchored)) = apply_start_and_window(opts, cand_ms) else {
     return RealignAction::Evict;
   };
   if anchored {

@@ -1,8 +1,8 @@
 use crate::common::{adv_ms, clock_now_ms, ms, wait_for_alive_tasks, yield_n, yield_until};
 use cordis_core::Context;
 use cordis_timer::{
-  CronSchedule, ExclusionCalendar, FailurePolicy, JobOptions, JobOptionsUpdate, OverlapPolicy, RetryPolicy, ScheduleError, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason,
-  TimerRemovedEvent, TimerSchedule, TimerService, TimerStartedEvent,
+  FailurePolicy, JobOptions, JobOptionsUpdate, OverlapPolicy, RetryPolicy, ScheduleError, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService,
+  TimerStartedEvent,
 };
 use std::sync::{
   Arc, Mutex,
@@ -15,83 +15,6 @@ async fn step_ms(step: u64, count: usize) {
   for _ in 0..count {
     adv_ms(step).await;
   }
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_update_exclusion_calendar_add_replace_and_clear() {
-  let ctx = Context::new();
-  let timer = TimerService;
-
-  let runs = Arc::new(AtomicUsize::new(0));
-  let runs_cb = Arc::clone(&runs);
-  let handle = timer
-    .schedule_in(&ctx, TimerSchedule::Every(ms(100)), JobOptions::new().with_name("live-cal").with_group("ops"), move || {
-      let runs_cb = Arc::clone(&runs_cb);
-      async move {
-        runs_cb.fetch_add(1, Ordering::SeqCst);
-      }
-    })
-    .unwrap();
-  let job_id = handle.id();
-
-  adv_ms(100).await;
-  yield_until(|| runs.load(Ordering::SeqCst) == 1, "initial run").await;
-
-  // Add an exclusion calendar blocking [now, now + 500ms); job must not fire during the window.
-  let now = clock_now_ms(&ctx, &timer);
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(now, now + 500).unwrap());
-  handle.update_options(JobOptionsUpdate::new().with_exclusion_calendar(Some(cal))).unwrap();
-  assert_eq!(handle.id(), job_id);
-  assert_eq!(handle.name(), Some("live-cal"));
-  assert_eq!(handle.group(), Some("ops"));
-
-  step_ms(100, 2).await;
-  assert_eq!(runs.load(Ordering::SeqCst), 1, "job should be skipped while inside exclusion window");
-
-  // Clearing the exclusion calendar unblocks the calendar-anchored job immediately on next period.
-  handle.update_options(JobOptionsUpdate::new().with_exclusion_calendar(None)).unwrap();
-  adv_ms(100).await;
-  yield_until(|| runs.load(Ordering::SeqCst) == 2, "resumed run after calendar clear").await;
-  assert_eq!(handle.id(), job_id);
-  assert_eq!(handle.runs(), 2);
-
-  handle.cancel();
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_update_exclusion_calendar_on_cron_job() {
-  let ctx = Context::new();
-  let timer = TimerService;
-
-  let runs = Arc::new(AtomicUsize::new(0));
-  let runs_cb = Arc::clone(&runs);
-  let handle = timer
-    .schedule_in(&ctx, TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap()), JobOptions::new().with_name("live-cron-cal"), move || {
-      let runs_cb = Arc::clone(&runs_cb);
-      async move {
-        runs_cb.fetch_add(1, Ordering::SeqCst);
-      }
-    })
-    .unwrap();
-
-  adv_ms(1_100).await;
-  yield_until(|| runs.load(Ordering::SeqCst) >= 1, "first cron run").await;
-  let before = runs.load(Ordering::SeqCst);
-
-  // Exclude the next 3 seconds.
-  let now = clock_now_ms(&ctx, &timer);
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(now, now + 3_000).unwrap());
-  handle.update_options(JobOptionsUpdate::new().with_exclusion_calendar(Some(cal))).unwrap();
-
-  step_ms(1_000, 2).await;
-  assert_eq!(runs.load(Ordering::SeqCst), before, "cron job must not fire inside excluded range");
-
-  // Clear the calendar and verify it resumes within 1s.
-  handle.update_options(JobOptionsUpdate::new().with_exclusion_calendar(None)).unwrap();
-  adv_ms(1_100).await;
-  yield_until(|| runs.load(Ordering::SeqCst) > before, "cron resumed after calendar clear").await;
-
-  handle.cancel();
 }
 
 #[tokio::test(start_paused = true)]
