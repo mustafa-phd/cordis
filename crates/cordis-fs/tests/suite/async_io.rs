@@ -1119,6 +1119,7 @@ async fn opened_file_tokio_io_traits() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 #[tokio::test(flavor = "current_thread")]
 async fn local_fs_async_ops_offload_and_do_not_stall_single_threaded_runtime() {
+  let _hub_guard = crate::common::watch_hub_lock().read().await;
   use cordis_fs::{FsProvider, LocalFs, OpContext, OpenedBody, ReadOptions, StatOptions, collect_stream};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

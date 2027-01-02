@@ -173,6 +173,7 @@ async fn composite_fs_walk_parent_ignores_and_precedence() {
 #[cfg(feature = "local")]
 #[tokio::test]
 async fn local_walk_parent_ignores_git_exclude_confinement_and_leaf_glob() {
+  let _hub_guard = crate::common::watch_hub_lock().read().await;
   use crate::common::{TestDir, confined_local_fs, local_fs};
   use cordis_fs::LocalFs;
 

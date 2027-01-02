@@ -140,6 +140,7 @@ async fn local_fs_crud_atomic_exclusive_conditional_and_walk() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_confinement_blocks_symlink_escapes_without_leaking_target() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("conf-root");
   let outside = TestDir::new("conf-outside");
   let secret_file = outside.write("secret.txt", "classified");
@@ -186,6 +187,7 @@ async fn local_confinement_blocks_symlink_escapes_without_leaking_target() {
 #[cfg(unix)]
 #[tokio::test]
 async fn fifo_is_rejected_non_blockingly_everywhere() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("fifo");
   let fifo = dir.join("pipe.fifo");
   create_fifo(&fifo);
@@ -286,10 +288,11 @@ fn watcher_kind_classification_and_merging() {
 
 #[tokio::test]
 async fn local_watcher_directory_tracking_and_file_rename_classification() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-dir-track");
   dir.mkdir("seeded_dir");
   dir.write("src_file.txt", "hello");
-  let mut wh = WatchHarness::start(&local_fs(), &dir.url(""), W10).await;
+  let mut wh = WatchHarness::start_exclusive(&local_fs(), &dir.url(""), W10).await;
   let changes = Arc::new(std::sync::Mutex::new(Vec::<Url>::new()));
   let changes_cb = Arc::clone(&changes);
   let _unsub_change = wh.watcher.on_change(move |u| changes_cb.lock().expect("lock").push(u));
@@ -335,13 +338,17 @@ async fn local_watcher_directory_tracking_and_file_rename_classification() {
 
 #[tokio::test]
 async fn local_watcher_events_filtering_and_policy_confinement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-dir");
   dir.mkdir("allowed");
   dir.mkdir("denied");
   let confined = local_fs().with_intercept(FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL)).unwrap();
-  let mut wh =
-    WatchHarness::start(&confined, &dir.url("allowed/"), WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])), recursive: true, ..Default::default() })
-      .await;
+  let mut wh = WatchHarness::start_exclusive(
+    &confined,
+    &dir.url("allowed/"),
+    WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])), recursive: true, ..Default::default() },
+  )
+  .await;
 
   let assert_allowed = |e: &WatchEvent| {
     let s = e.url.as_str();
@@ -420,6 +427,7 @@ async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_confined_copy_and_merge_preserve_nofollow_safety() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("cp-conf-root");
   let outside = TestDir::new("cp-conf-out");
   let secret = outside.write("secret.txt", "untouched");
@@ -468,6 +476,7 @@ async fn copy_tree_depth_cap_and_local_copy_failure_cleanup() {
 
 #[tokio::test]
 async fn local_fs_hard_link_semantics_confinement_and_policy() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("hl-root");
   let outside = TestDir::new("hl-out");
   root.write("a.txt", "hello-local");
@@ -528,6 +537,7 @@ async fn local_fs_hard_link_semantics_confinement_and_policy() {
 
 #[tokio::test]
 async fn copy_with_write_only_destination_local_and_memory() {
+  let _hub_guard = watch_hub_lock().read().await;
   async fn exercise_write_only_copy(admin: &Fs, scoped: &Fs, src_base: &str, dst_base: &str, denied_base: &str, test_symlinks: bool) {
     let (su, du, nu) = (|r: &str| format!("{src_base}{r}"), |r: &str| format!("{dst_base}{r}"), |r: &str| format!("{denied_base}{r}"));
     admin.write_file(du("existing.txt"), "keep-me").await.unwrap();
@@ -607,6 +617,7 @@ async fn copy_with_write_only_destination_local_and_memory() {
 
 #[tokio::test]
 async fn local_confined_deep_nested_ops_and_symlink_containment() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("deep-conf-root");
   let outside = TestDir::new("deep-conf-out");
   let secret = outside.write("secret.txt", "classified");
@@ -692,6 +703,7 @@ async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_trailing_slash_symlink_remove_and_rename_do_not_mutate_target() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("trail-sym-local");
   root.write("real_dir/keep.txt", "precious");
   root.symlink(root.join("real_dir"), "abs_link");
@@ -871,9 +883,11 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
 
 #[tokio::test]
 async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-fifo-debounce");
   let mut wh =
-    WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None, recursive: true, ..Default::default() }).await;
+    WatchHarness::start_exclusive(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None, recursive: true, ..Default::default() })
+      .await;
   dir.write("first.txt", "1");
   for i in 0..300 {
     dir.write("hot.txt", format!("v{i}"));
@@ -900,7 +914,7 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
   fdir.mkdir("target");
   let outside = TestDir::new("watch-excluded-outside");
   outside.write("secret.txt", "classified");
-  let mut fwh = WatchHarness::start(
+  let mut fwh = WatchHarness::start_exclusive(
     &confined_local_fs(&fdir.url(""), FsPermissionSet::ALL),
     &fdir.url(""),
     WatchOptions { debounce_ms: Some(15), filter: Some(WatchFilter::Patterns(vec!["src/**".into()])), recursive: true, ..Default::default() },
@@ -930,7 +944,7 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
   pdir.mkdir("sub");
   let wrong_flag = Arc::new(AtomicBool::new(false));
   let wc = Arc::clone(&wrong_flag);
-  let mut pwh = WatchHarness::start(
+  let mut pwh = WatchHarness::start_exclusive(
     &confined_local_fs(&pdir.url(""), FsPermissionSet::ALL),
     &pdir.url(""),
     WatchOptions {
@@ -955,6 +969,7 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
 
 #[tokio::test]
 async fn atomic_write_rejects_mid_stream_root_rotation_for_subdir_and_file_roots() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::{FsProvider, OpContext};
 
   fn gated_stream(payload: &'static [u8]) -> (cordis_fs::ByteStream, oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -1033,6 +1048,7 @@ async fn atomic_write_rejects_mid_stream_root_rotation_for_subdir_and_file_roots
 
 #[tokio::test]
 async fn local_copy_preserve_timestamps_dereference_and_confinement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (root, outside) = (TestDir::new("cp-ts-deref-root"), TestDir::new("cp-ts-deref-out"));
   let secret = outside.write("secret.txt", "outside-secret");
   let fs = local_fs();
@@ -1156,6 +1172,7 @@ async fn local_copy_preserve_timestamps_dereference_and_confinement() {
 
 #[tokio::test]
 async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-bounded-seed");
   let deep = (0..48).fold(dir.join("deep"), |p, i| p.join(format!("l{i}")));
   std::fs::create_dir_all(&deep).unwrap();
@@ -1165,7 +1182,7 @@ async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
   dir.mkdir("shallow_dir");
 
   let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
-  let mut wh = WatchHarness::start(&fs, &dir.url(""), W10).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url(""), W10).await;
   let quick = fs.watch_async_with(dir.url(""), W10).await.unwrap();
   quick.dispose();
   assert!(quick.is_closed());
@@ -1179,7 +1196,7 @@ async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
   let fdir = TestDir::new("watch-seed-filter");
   fdir.mkdir("included/sub");
   fdir.mkdir("excluded/a/b/c");
-  let mut fwh = WatchHarness::start(
+  let mut fwh = WatchHarness::start_exclusive(
     &confined_local_fs(&fdir.url(""), FsPermissionSet::ALL),
     &fdir.url(""),
     WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["included/**".into()])), recursive: true, ..Default::default() },
@@ -1202,6 +1219,7 @@ async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_watcher_confined_seeding_skips_symlinks_and_cycles() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (root, outside) = (TestDir::new("watch-seed-sym-root"), TestDir::new("watch-seed-sym-out"));
   outside.mkdir("ext_sub/nested");
   outside.write("ext_sub/secret.txt", "classified");
@@ -1210,7 +1228,7 @@ async fn local_watcher_confined_seeding_skips_symlinks_and_cycles() {
   root.symlink(root.join("real_dir"), "internal_link");
   root.symlink("..", "real_dir/self_cycle");
 
-  let mut cwh = WatchHarness::start(&confined_local_fs(&root.url(""), FsPermissionSet::ALL), &root.url(""), W10).await;
+  let mut cwh = WatchHarness::start_exclusive(&confined_local_fs(&root.url(""), FsPermissionSet::ALL), &root.url(""), W10).await;
   outside.write("ext_sub/mutated.txt", "outside-change");
   root.mkdir("created_inside");
   let mut leaked = false;
@@ -1226,7 +1244,7 @@ async fn local_watcher_confined_seeding_skips_symlinks_and_cycles() {
   cwh.expect(WatchEventKind::RemoveDir, "/created_inside/").await;
   cwh.dispose();
 
-  let mut uwh = WatchHarness::start(&local_fs(), &root.url(""), W10).await;
+  let mut uwh = WatchHarness::start_exclusive(&local_fs(), &root.url(""), W10).await;
   root.mkdir("unconfined_dir");
   uwh.expect(WatchEventKind::CreateDir, "/unconfined_dir/").await;
   std::fs::remove_dir(root.join("unconfined_dir")).unwrap();
@@ -1236,8 +1254,9 @@ async fn local_watcher_confined_seeding_skips_symlinks_and_cycles() {
 
 #[tokio::test]
 async fn local_watcher_runtime_directory_churn_and_remove_dir_tracking() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-dir-churn");
-  let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), W10).await;
+  let mut wh = WatchHarness::start_exclusive(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), W10).await;
   let changes = Arc::new(std::sync::Mutex::new(Vec::<Url>::new()));
   let cb = Arc::clone(&changes);
   let _unsub_change = wh.watcher.on_change(move |u| cb.lock().expect("lock").push(u));
@@ -1259,6 +1278,7 @@ async fn local_watcher_runtime_directory_churn_and_remove_dir_tracking() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn single_thread_tokio_local_io_offloads_without_stalling_async_tasks() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::sync::atomic::AtomicUsize;
 
   let dir = TestDir::new("single-thread-offload");
@@ -1297,6 +1317,7 @@ async fn single_thread_tokio_local_io_offloads_without_stalling_async_tasks() {
 
 #[tokio::test]
 async fn concurrent_shorter_non_atomic_write_leaves_zero_stale_tail_bytes() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("shorter-write-trunc");
   let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
   let target = dir.url("target.bin");
@@ -1393,12 +1414,13 @@ async fn concurrent_root_cache_contention_and_rotation_liveness() {
 
 #[tokio::test]
 async fn local_watcher_reparents_and_prunes_descendant_dirs_on_rename_and_remove() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (dir, outside) = (TestDir::new("watch-rename-subdirs"), TestDir::new("watch-rename-outside"));
   dir.mkdir("a/sub/deep");
   dir.mkdir("stale/child");
   outside.mkdir("moved/nested");
 
-  let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), W10).await;
+  let mut wh = WatchHarness::start_exclusive(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), W10).await;
 
   std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
   wh.expect_dir_rename("/a/", "/b/").await;
@@ -1717,6 +1739,7 @@ async fn resolve_and_stat_batch_enforces_policy_on_non_local_file_provider() {
 
 #[tokio::test]
 async fn local_batched_walk_parity_security_submount_and_early_drop() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::{BoxFuture, Capabilities, DirEntryStream, FsProvider, OpContext, RealpathResult, Stats, SupportedOps, WalkEntry};
   use url::Url;
 
@@ -1956,6 +1979,7 @@ async fn local_copy_filter_single_recursive_pruning_exclude_and_deref() {
 
 #[tokio::test]
 async fn local_resolve_and_open_batch_inline_stream_head_and_confinement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (dir, fs) = (TestDir::new("local-resolve-open-batch"), local_fs());
   dir.write("root/small.txt", "hello-small");
   dir.write("root/empty.txt", "");
@@ -1995,6 +2019,7 @@ async fn local_resolve_and_open_batch_inline_stream_head_and_confinement() {
 
 #[tokio::test]
 async fn local_file_handle_conformance_and_confinement_security() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (root, outside) = (TestDir::new("fh-root"), TestDir::new("fh-outside"));
   let secret = outside.write("secret.txt", "top-secret");
   #[cfg(unix)]
@@ -2054,6 +2079,7 @@ async fn local_file_handle_read_at_virtual_procfs_and_growing_file() {
 
 #[tokio::test]
 async fn local_walk_sort_inline_stat_and_same_file_system() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("walk-parity-opts");
   dir.write("z.txt", "zzz");
   dir.write("a.txt", "a");
@@ -2111,6 +2137,7 @@ async fn confined_single_file_resolve_and_open_propagates_permission_denied() {
 
 #[tokio::test]
 async fn local_open_if_match_with_create_on_missing_file_does_not_leak_empty_file() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("open-if-match-no-leak");
   let (unconf, conf) = (local_fs(), confined_local_fs(&dir.url(""), FsPermissionSet::ALL));
   for (label, fs) in [("unconfined", &unconf), ("confined", &conf)] {
@@ -2198,6 +2225,7 @@ async fn confined_root_cache_invalidation_and_concurrent_multi_root_hits() {
 
 #[tokio::test]
 async fn confined_single_file_resolve_and_open_batch_errors_and_bodies() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (dir, fs) = (TestDir::new("single-file-open"), local_fs());
   let payload = vec![b'A'; 128];
   dir.write("readable.bin", &payload);
@@ -2299,6 +2327,7 @@ fn local_file_handle_locking_avoids_blocking_pool_exhaustion_and_handles_cancel_
 #[cfg(unix)]
 #[tokio::test]
 async fn confined_local_fs_atomic_writes_and_mkdir_block_leaf_dangling_and_dir_symlinks() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("cap-conf-root");
   let outside = TestDir::new("cap-conf-outside");
   let secret = outside.write("secret.txt", "untouched");
@@ -2524,6 +2553,7 @@ async fn confined_local_watch_and_reroute_enforce_confinement_and_policy() {
 
 #[tokio::test]
 async fn local_statfs_reports_capacity_and_enforces_confinement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let tmp = TestDir::new("local-statfs");
   let root = tmp.path().join("root");
   let outside = tmp.path().join("outside");
@@ -2619,6 +2649,7 @@ async fn local_statfs_reports_capacity_and_enforces_confinement() {
 
 #[tokio::test]
 async fn walk_confined_local_matches_generic_fs_walk() {
+  let _hub_guard = watch_hub_lock().read().await;
   struct NoFastWalk(LocalFs);
   impl FsProvider for NoFastWalk {
     fn capabilities(&self) -> Capabilities {
@@ -2790,13 +2821,14 @@ fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
 
 #[tokio::test]
 async fn local_fs_non_recursive_watch_and_parity() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-nonrec");
   dir.mkdir("existing_sub/deep");
   dir.write("single.txt", "v1");
 
   let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
-  let mut wh_nr = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
-  let mut wh_rec = WatchHarness::start(&fs, &dir.url(""), W10).await;
+  let mut wh_nr = WatchHarness::start_exclusive(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
+  let mut wh_rec = WatchHarness::start_exclusive(&fs, &dir.url(""), W10).await;
 
   // 1. Nested grandchild write must be ignored by non-recursive watcher, delivered to recursive watcher.
   dir.write("existing_sub/deep/grandchild.txt", "nested");
@@ -2835,7 +2867,7 @@ async fn local_fs_non_recursive_watch_and_parity() {
   wh_rec.dispose();
 
   // 4. Exact file watch parity with recursive: false.
-  let mut wh_file = WatchHarness::start(&fs, &dir.url("single.txt"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
+  let mut wh_file = WatchHarness::start_exclusive(&fs, &dir.url("single.txt"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   dir.write("single.txt", "v2");
   let ev = next_matching_event(&mut wh_file.rx, Duration::from_secs(3), |_| {}, |e| e.url.as_str().ends_with("/single.txt")).await;
   assert!(ev.is_some(), "expected event for single-file watch with recursive: false");
@@ -2844,6 +2876,7 @@ async fn local_fs_non_recursive_watch_and_parity() {
 
 #[tokio::test]
 async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-parity");
   let fs = local_fs();
   let nonrec = WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() };
@@ -2851,8 +2884,8 @@ async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
 
   // 1. Non-recursive root self-events (including with a WatchFilter configured).
   dir.mkdir("self_target");
-  let mut wh_self = WatchHarness::start(&fs, &dir.url("self_target/"), nonrec.clone()).await;
-  let mut wh_self_filt = WatchHarness::start(&fs, &dir.url("self_target/"), nonrec_filt).await;
+  let mut wh_self = WatchHarness::start_exclusive(&fs, &dir.url("self_target/"), nonrec.clone()).await;
+  let mut wh_self_filt = WatchHarness::start_exclusive(&fs, &dir.url("self_target/"), nonrec_filt).await;
 
   dir.write("self_target/note.txt", "skip");
   dir.write("self_target/hit.rs", "match");
@@ -2871,7 +2904,7 @@ async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   // 2. Same-name parent/file watch (foo/foo) ignores parent directory events and only emits for foo/foo.
   dir.mkdir("foo");
   dir.write("foo/foo", "v1");
-  let mut wh_same = WatchHarness::start(&fs, &dir.url("foo/foo"), nonrec.clone()).await;
+  let mut wh_same = WatchHarness::start_exclusive(&fs, &dir.url("foo/foo"), nonrec.clone()).await;
 
   set_mtime(&fs, dir.url("foo/").as_str(), 1_700_000_000_000).await;
   dir.write("foo/other.txt", "sibling");
@@ -2894,7 +2927,7 @@ async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
 
   // 3. Recursive mkdir notifies non-recursive ancestor watcher for newly created direct child only.
   dir.mkdir("anc");
-  let mut wh_anc = WatchHarness::start(&fs, &dir.url("anc/"), nonrec).await;
+  let mut wh_anc = WatchHarness::start_exclusive(&fs, &dir.url("anc/"), nonrec).await;
   fs.mkdir_all(dir.url("anc/fresh/mid/leaf")).await.unwrap();
   let mut leaked_nested = false;
   let ev_anc = next_matching_event(
@@ -2910,6 +2943,7 @@ async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
 
 #[tokio::test]
 async fn local_fs_atomic_sync_persists_confined_unconfined_and_exclusive() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("atomic-sync");
   let fs = local_fs();
 
@@ -2949,6 +2983,7 @@ async fn local_fs_atomic_sync_persists_confined_unconfined_and_exclusive() {
 
 #[tokio::test]
 async fn local_confined_atomic_write_rejects_subdir_rename_outside_root() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::WriteSource;
 
   let root = TestDir::new("atomic-subdir-root");
@@ -3050,6 +3085,7 @@ async fn local_fs_walk_filter_entry_and_sort_by_hooks() {
 
 #[tokio::test]
 async fn local_confined_depth_two_read_dir_and_watcher_rename_reseeding() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::sync::Mutex;
 
   let dir = TestDir::new("conf-depth2-seed");
@@ -3069,7 +3105,7 @@ async fn local_confined_depth_two_read_dir_and_watcher_rename_reseeding() {
   assert_eq!(d3, vec!["deep.txt"]);
 
   // Confined watcher seeding & rename re-seeding must traverse depth-2+ dirs without errors.
-  let mut harness = WatchHarness::start(&cfs, &dir.url(""), WatchOptions { recursive: true, ..Default::default() }).await;
+  let mut harness = WatchHarness::start_exclusive(&cfs, &dir.url(""), WatchOptions { recursive: true, ..Default::default() }).await;
   let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let err_c = Arc::clone(&errors);
   let _err_unsub = harness.watcher.on_error(move |e| err_c.lock().unwrap().push(e.to_string()));
@@ -3088,6 +3124,7 @@ async fn local_confined_depth_two_read_dir_and_watcher_rename_reseeding() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_walk_follow_symlinks_filter_entry_called_once_with_resolved_type() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::sync::Mutex;
 
   let dir = TestDir::new("local-walk-sym-once");
@@ -3125,6 +3162,7 @@ async fn local_walk_follow_symlinks_filter_entry_called_once_with_resolved_type(
 
 #[tokio::test]
 async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
+  let _hub_guard = watch_hub_lock().read().await;
   use crate::common::DropNotify;
 
   let fs = local_fs();
@@ -3134,7 +3172,7 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
     let dir = TestDir::new("watch-idle-dispose");
     let (exit_tx, exit_rx) = oneshot::channel();
     let guard = Arc::new(DropNotify(Some(exit_tx)));
-    let wh = WatchHarness::start(
+    let wh = WatchHarness::start_exclusive(
       &fs,
       &dir.url(""),
       WatchOptions {
@@ -3160,7 +3198,7 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
     let (seen_tx, seen_rx) = oneshot::channel();
     let seen_tx = std::sync::Mutex::new(Some(seen_tx));
     let guard = Arc::new(DropNotify(Some(exit_tx)));
-    let wh = WatchHarness::start(
+    let wh = WatchHarness::start_exclusive(
       &fs,
       &dir.url(""),
       WatchOptions {
@@ -3189,7 +3227,7 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
   // 3. Events flush accurately at a debounce deadline > 50ms.
   {
     let dir = TestDir::new("watch-debounce-flush");
-    let mut wh = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(120), filter: None, recursive: true, ..Default::default() }).await;
+    let mut wh = WatchHarness::start_exclusive(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(120), filter: None, recursive: true, ..Default::default() }).await;
     let wrote_at = std::time::Instant::now();
     dir.write("debounced.txt", "v1");
     dir.write("debounced.txt", "v2");
@@ -3301,6 +3339,7 @@ async fn watcher_quotas_enforce_busy_in_fs_and_local_fs() {
 
 #[tokio::test]
 async fn local_fs_max_read_bytes_enforces_cap() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("local-max-read-bytes");
   dir.write("empty.bin", "");
   dir.write("one.bin", "x");
@@ -3412,6 +3451,7 @@ async fn wait_removed(fs: &Fs, url: &Url) {
 
 #[tokio::test]
 async fn confined_raii_temp_dir_and_temp_file_local() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("raii-temp-local");
   let outside = TestDir::new("raii-temp-outside");
   let fs = Fs::new();
@@ -3638,6 +3678,7 @@ async fn confined_root_handles_queue_overflow_burst_and_cleans_up_watches() {
 
 #[tokio::test]
 async fn temp_dir_policy_confinement_blocks_symlink_escapes_and_preserves_parent_policy() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("tempdir-confine-root");
   let outside = TestDir::new("tempdir-confine-outside");
   let outside_file = outside.write("secret.txt", "outside-secret");
@@ -3713,6 +3754,7 @@ async fn temp_dir_policy_confinement_blocks_symlink_escapes_and_preserves_parent
 
 #[tokio::test(flavor = "current_thread")]
 async fn local_temp_drop_offloads_on_current_thread_runtime_and_cleans_sync_on_non_tokio_thread() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("temp-drop-offload");
   let local = Arc::new(LocalFs::confined(root.path()));
   let fs = Fs::new();
@@ -3783,6 +3825,7 @@ async fn local_temp_drop_offloads_on_current_thread_runtime_and_cleans_sync_on_n
 
 #[tokio::test]
 async fn temp_file_persist_and_noclobber_local() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::PersistError;
 
   let root = TestDir::new("temp-persist-local");
@@ -3908,6 +3951,7 @@ async fn temp_file_persist_and_noclobber_local() {
 #[cfg(unix)]
 #[tokio::test]
 async fn temp_file_and_mkdtemp_enforce_private_unix_modes() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::PermissionsExt as _;
 
   let root = TestDir::new("temp-private-modes");
@@ -3944,6 +3988,7 @@ async fn temp_file_and_mkdtemp_enforce_private_unix_modes() {
 
 #[tokio::test]
 async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_cleanup() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::{
     BoxFuture, ByteStream, Capabilities, DirEntryStream, FileHandle, FileTimes, FsError, OpenOptions, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WriteOptions, WriteResult,
   };
@@ -4325,6 +4370,7 @@ impl Drop for RestorePermGuard {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   let dir = TestDir::new("walk-unreadable");
@@ -4367,6 +4413,7 @@ async fn local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url() {
 
 #[tokio::test]
 async fn local_walk_root_init_errors_terminate_cleanly() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("walk-root-errors");
   let fs = local_fs();
 
@@ -4396,6 +4443,7 @@ fn count_open_fds_under(root: &Path) -> usize {
 
 #[tokio::test]
 async fn local_walk_max_open_bounds_open_dir_handles_on_deep_tree() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::sync::atomic::AtomicUsize;
 
   let dir = TestDir::new("walk-max-open-32");
@@ -4464,6 +4512,7 @@ async fn local_walk_max_open_bounds_open_dir_handles_on_deep_tree() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_walk_max_open_reopens_across_symlink_jumps() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("walk-max-open-sym");
   dir.write("target/t1/t2/t3/t4/deep.txt", "deep");
   dir.write("target/t1/z_sib/sib.txt", "sib");
@@ -4514,6 +4563,7 @@ fn is_temporary_file_handles_24_byte_utf8_boundaries_and_watcher_emit_event() {
 
 #[tokio::test]
 async fn local_write_and_write_bytes_return_version_and_chain_if_match() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::{WriteSource, bytes_stream};
 
   let dir = TestDir::new("local-write-versions");
@@ -4590,6 +4640,7 @@ async fn local_temp_file_builder_suffix_permissions_and_keep() {
 
 #[tokio::test]
 async fn path_confinement_helper_boundaries() {
+  let _hub_guard = watch_hub_lock().read().await;
   // 1. normalize_confined_rel_path boundaries: empty, CurDir, internal ParentDir, exact pop-to-empty, escapes, absolute.
   assert_eq!(normalize_confined_rel_path(Path::new("")), Some(PathBuf::new()));
   assert_eq!(normalize_confined_rel_path(Path::new(".")), Some(PathBuf::new()));
@@ -4660,6 +4711,7 @@ async fn path_confinement_helper_boundaries() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_fs_mkdir_with_mode_single_recursive_and_masking() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::MkdirOptions;
 
   async fn exercise_mkdir_mode(dir: &TestDir, fs: &Fs) {
@@ -4713,6 +4765,7 @@ async fn local_fs_mkdir_with_mode_single_recursive_and_masking() {
 #[cfg(unix)]
 #[tokio::test]
 async fn confined_chained_symlink_escape_blocked_on_symlink_and_read_link() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("chained-sym-root");
   let outside = TestDir::new("chained-sym-out");
   outside.write("secret.txt", "top-secret");
@@ -4783,6 +4836,7 @@ async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
 #[cfg(unix)]
 #[tokio::test]
 async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::MkdirOptions;
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -4846,6 +4900,7 @@ async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sync_parent_dir_propagates_reopen_and_sync_errors() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   let dir = TestDir::new("sync-parent-dir-errors");
@@ -4928,6 +4983,7 @@ async fn local_watch_and_resolve_watch_url_guard_tokio_runtime_threads() {
 
 #[tokio::test]
 async fn exclusive_atomic_writes_concurrent_symlink_refusal_and_no_temp_leaks() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("exclusive-atomic-writes");
   let assert_no_temp_files = |dir: &Path| {
     let temps: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| is_temporary_file(name)).collect();
@@ -5328,6 +5384,7 @@ async fn sigkill_mid_write_preserves_atomicity_and_allows_orphan_temp_cleanup() 
 #[cfg(unix)]
 #[tokio::test]
 async fn local_non_recursive_copy_preserves_symlinks_cross_mount_and_confinement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("nonrec-sym-root");
   let outside = TestDir::new("nonrec-sym-out");
   let secret = outside.write("secret.txt", "outside-secret");
@@ -5402,6 +5459,7 @@ async fn local_non_recursive_copy_preserves_symlinks_cross_mount_and_confinement
 #[cfg(unix)]
 #[tokio::test]
 async fn local_copy_symlink_self_copy_atomic_overwrite_and_tree_destinations() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("cp-sym-atomic-tree");
   root.write("a.txt", "alpha");
   root.write("b.txt", "beta");
@@ -5457,6 +5515,7 @@ async fn local_copy_symlink_self_copy_atomic_overwrite_and_tree_destinations() {
 
 #[tokio::test]
 async fn local_walk_ignore_hidden_and_hierarchical_gitignore_with_glob_and_confinement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("local-walk-gitignore");
   let outside = TestDir::new("local-walk-gitignore-out");
   outside.write("evil.gitignore", "*.rs\n");
@@ -5501,6 +5560,7 @@ async fn local_walk_ignore_hidden_and_hierarchical_gitignore_with_glob_and_confi
 
 #[tokio::test]
 async fn local_walk_gitignore_trailing_globstar_descendants_and_negation() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root = TestDir::new("local-walk-gitignore-globstar");
   root.write(
     ".gitignore",
@@ -5551,6 +5611,7 @@ async fn local_walk_gitignore_trailing_globstar_descendants_and_negation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn confined_symlink_validation_fails_closed_on_eacces_and_preserves_dangling_targets() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   let dir = TestDir::new("confined-symlink-eacces");
@@ -5584,6 +5645,7 @@ async fn confined_symlink_validation_fails_closed_on_eacces_and_preserves_dangli
 
 #[tokio::test]
 async fn level1_parity_access_dir_ref_and_copy_local() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::AccessMode;
 
   let dir = TestDir::new("local-level1-parity");
@@ -5643,6 +5705,7 @@ async fn level1_parity_access_dir_ref_and_copy_local() {
 #[cfg(all(feature = "local", unix))]
 #[tokio::test]
 async fn access_confined_rejects_symlink_escapes_and_pins_targets() {
+  let _hub_guard = watch_hub_lock().read().await;
   use cordis_fs::AccessMode;
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -5696,4 +5759,72 @@ async fn access_confined_rejects_symlink_escapes_and_pins_targets() {
   file_conf.mount("file:", Arc::new(LocalFs::confined(dir.join("root/inside.txt")))).unwrap().detach();
   file_conf.access(dir.url("root/inside.txt"), AccessMode::Write).await.unwrap();
   assert_err!(file_conf.access(dir.url("root/inside.txt/"), AccessMode::Write).await, NotADirectory);
+}
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn access_mode_local_permissions_policy_and_confined_symlinks() {
+  let _hub_guard = watch_hub_lock().read().await;
+  use cordis_fs::AccessMode;
+  use std::os::unix::fs::MetadataExt as _;
+
+  let dir = TestDir::new("local-access-modes");
+  dir.write("outside/secret.txt", "secret");
+  dir.write("root/target.txt", "hello");
+  dir.symlink(dir.join("outside/secret.txt"), "root/escape.txt");
+  dir.symlink("target.txt", "root/link.txt");
+
+  if std::fs::metadata(dir.join("root/target.txt")).unwrap().uid() == 0 {
+    run_unprivileged_self_test("local_and_security::access_mode_local_permissions_policy_and_confined_symlinks");
+    return;
+  }
+
+  let target_path = dir.join("root/target.txt");
+  let _restore = RestorePermGuard { path: target_path.clone(), mode: 0o600 };
+
+  let unconfined = local_fs();
+  let confined = confined_local_fs(&dir.url("root/"), FsPermissionSet::ALL);
+
+  // Confined symlink escape must be denied for every AccessMode variant.
+  for mode in [AccessMode::F_OK, AccessMode::R_OK, AccessMode::W_OK, AccessMode::X_OK, AccessMode::READ_WRITE, AccessMode::ALL] {
+    assert_err!(confined.access(dir.url("root/escape.txt"), mode).await, InterceptDenied);
+  }
+
+  // Permission matrix on both unconfined and confined LocalFs.
+  for (file_mode, allow_r, allow_w, allow_x) in [
+    (0o000u32, false, false, false),
+    (0o400, true, false, false),
+    (0o200, false, true, false),
+    (0o100, false, false, true),
+    (0o600, true, true, false),
+    (0o500, true, false, true),
+    (0o700, true, true, true),
+  ] {
+    confined.set_permissions(dir.url("root/target.txt"), file_mode).await.unwrap();
+    for fs in [&unconfined, &confined] {
+      for url in [dir.url("root/target.txt"), dir.url("root/link.txt")] {
+        fs.access(&url, AccessMode::F_OK).await.unwrap();
+        assert_eq!(fs.access(&url, AccessMode::R_OK).await.is_ok(), allow_r, "mode={file_mode:#o} R_OK");
+        assert_eq!(fs.access(&url, AccessMode::W_OK).await.is_ok(), allow_w, "mode={file_mode:#o} W_OK");
+        assert_eq!(fs.access(&url, AccessMode::X_OK).await.is_ok(), allow_x, "mode={file_mode:#o} X_OK");
+        assert_eq!(fs.access(&url, AccessMode::R_OK | AccessMode::W_OK).await.is_ok(), allow_r && allow_w, "mode={file_mode:#o} RW");
+        assert_eq!(fs.access(&url, AccessMode::ALL).await.is_ok(), allow_r && allow_w && allow_x, "mode={file_mode:#o} ALL");
+      }
+    }
+  }
+  confined.set_permissions(dir.url("root/target.txt"), 0o700).await.unwrap();
+
+  // Policy checks on LocalFs.
+  let ro = confined_local_fs(&dir.url("root/"), FsPermissionSet::READ);
+  ro.access(dir.url("root/target.txt"), AccessMode::F_OK).await.unwrap();
+  ro.access(dir.url("root/target.txt"), AccessMode::R_OK).await.unwrap();
+  ro.access(dir.url("root/target.txt"), AccessMode::X_OK).await.unwrap();
+  assert_err!(ro.access(dir.url("root/target.txt"), AccessMode::W_OK).await, InterceptDenied);
+  assert_err!(ro.access(dir.url("root/target.txt"), AccessMode::R_OK | AccessMode::W_OK).await, InterceptDenied);
+
+  let wo = confined_local_fs(&dir.url("root/"), FsPermissionSet::WRITE);
+  wo.access(dir.url("root/target.txt"), AccessMode::W_OK).await.unwrap();
+  assert_err!(wo.access(dir.url("root/target.txt"), AccessMode::F_OK).await, InterceptDenied);
+  assert_err!(wo.access(dir.url("root/target.txt"), AccessMode::R_OK).await, InterceptDenied);
+  assert_err!(wo.access(dir.url("root/target.txt"), AccessMode::X_OK).await, InterceptDenied);
 }

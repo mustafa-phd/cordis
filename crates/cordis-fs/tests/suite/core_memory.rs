@@ -4002,3 +4002,96 @@ async fn level1_parity_access_dir_ref_and_copy_memory() {
   fs.copy_with("memory:///p/link.txt", "memory:///p/sym_deref.txt", CopyOptions { atomic: true, dereference: true, ..Default::default() }).await.unwrap();
   assert_eq!(fs.read_text("memory:///p/sym_deref.txt").await.unwrap(), "updated");
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn access_mode_flags_serde_memory_permissions_and_policy() {
+  use cordis_fs::AccessMode;
+
+  // Bitflag constants, aliases, and operations.
+  assert_eq!(AccessMode::F_OK, AccessMode::EXISTS);
+  assert_eq!(AccessMode::R_OK, AccessMode::READ);
+  assert_eq!(AccessMode::W_OK, AccessMode::WRITE);
+  assert_eq!(AccessMode::X_OK, AccessMode::EXECUTE);
+  assert_eq!(AccessMode::Write, AccessMode::W_OK);
+  assert_eq!(AccessMode::default(), AccessMode::W_OK);
+  assert_eq!(AccessMode::R_OK | AccessMode::W_OK, AccessMode::READ_WRITE);
+  assert_eq!(AccessMode::R_OK | AccessMode::W_OK | AccessMode::X_OK, AccessMode::ALL);
+  assert!(AccessMode::F_OK.is_exists_only());
+  assert!(!AccessMode::R_OK.is_exists_only());
+  assert!((AccessMode::R_OK | AccessMode::X_OK).contains(AccessMode::R_OK));
+  assert!((AccessMode::R_OK | AccessMode::X_OK).contains(AccessMode::X_OK));
+  assert!(!(AccessMode::R_OK | AccessMode::X_OK).contains(AccessMode::W_OK));
+  assert_eq!(AccessMode::from_bits_truncate(0xFF), AccessMode::ALL);
+
+  // Serde roundtrip for integer masks and backward-compatible string forms.
+  for (raw, expected) in [
+    ("0", AccessMode::F_OK),
+    ("1", AccessMode::X_OK),
+    ("2", AccessMode::W_OK),
+    ("4", AccessMode::R_OK),
+    ("6", AccessMode::READ_WRITE),
+    ("7", AccessMode::ALL),
+    (r#""write""#, AccessMode::W_OK),
+    (r#""Write""#, AccessMode::W_OK),
+    (r#""read""#, AccessMode::R_OK),
+    (r#""execute""#, AccessMode::X_OK),
+    (r#""exists""#, AccessMode::F_OK),
+    (r#""r_ok""#, AccessMode::R_OK),
+    (r#""w_ok""#, AccessMode::W_OK),
+    (r#""x_ok""#, AccessMode::X_OK),
+    (r#""f_ok""#, AccessMode::F_OK),
+    (r#""rw""#, AccessMode::READ_WRITE),
+    (r#""all""#, AccessMode::ALL),
+  ] {
+    let parsed: AccessMode = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed, expected, "raw={raw}");
+  }
+  assert_eq!(serde_json::to_string(&AccessMode::READ_WRITE).unwrap(), "6");
+  assert!(serde_json::from_str::<AccessMode>("8").is_err());
+  assert!(serde_json::from_str::<AccessMode>(r#""bogus""#).is_err());
+
+  // MemoryFs permission matrix across modes.
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///perm/").await.unwrap();
+  fs.write_file("memory:///perm/f.txt", "data").await.unwrap();
+  fs.symlink("f.txt", "memory:///perm/link.txt").await.unwrap();
+
+  for (file_mode, allow_r, allow_w, allow_x) in [
+    (0o000u32, false, false, false),
+    (0o444, true, false, false),
+    (0o222, false, true, false),
+    (0o111, false, false, true),
+    (0o644, true, true, false),
+    (0o555, true, false, true),
+    (0o755, true, true, true),
+  ] {
+    fs.set_permissions("memory:///perm/f.txt", file_mode).await.unwrap();
+    for path in ["memory:///perm/f.txt", "memory:///perm/link.txt"] {
+      fs.access(path, AccessMode::F_OK).await.unwrap();
+      assert_eq!(fs.access(path, AccessMode::R_OK).await.is_ok(), allow_r, "mode={file_mode:#o} R_OK");
+      assert_eq!(fs.access(path, AccessMode::W_OK).await.is_ok(), allow_w, "mode={file_mode:#o} W_OK");
+      assert_eq!(fs.access(path, AccessMode::X_OK).await.is_ok(), allow_x, "mode={file_mode:#o} X_OK");
+      assert_eq!(fs.access(path, AccessMode::R_OK | AccessMode::W_OK).await.is_ok(), allow_r && allow_w, "mode={file_mode:#o} RW");
+      assert_eq!(fs.access(path, AccessMode::ALL).await.is_ok(), allow_r && allow_w && allow_x, "mode={file_mode:#o} ALL");
+    }
+  }
+  fs.set_permissions("memory:///perm/f.txt", 0o755).await.unwrap();
+
+  // Policy permission mapping: F_OK/R_OK/X_OK require READ; W_OK requires WRITE; combined requires both.
+  let ro = fs.with_intercept(FsIntercept::allow("memory:///perm/", FsPermissionSet::READ)).unwrap();
+  ro.access("memory:///perm/f.txt", AccessMode::F_OK).await.unwrap();
+  ro.access("memory:///perm/f.txt", AccessMode::R_OK).await.unwrap();
+  ro.access("memory:///perm/f.txt", AccessMode::X_OK).await.unwrap();
+  ro.access("memory:///perm/f.txt", AccessMode::R_OK | AccessMode::X_OK).await.unwrap();
+  assert_err!(ro.access("memory:///perm/f.txt", AccessMode::W_OK).await, InterceptDenied);
+  assert_err!(ro.access("memory:///perm/f.txt", AccessMode::R_OK | AccessMode::W_OK).await, InterceptDenied);
+  assert_err!(ro.access("memory:///perm/f.txt", AccessMode::ALL).await, InterceptDenied);
+
+  let wo = fs.with_intercept(FsIntercept::allow("memory:///perm/", FsPermissionSet::WRITE)).unwrap();
+  wo.access("memory:///perm/f.txt", AccessMode::W_OK).await.unwrap();
+  assert_err!(wo.access("memory:///perm/f.txt", AccessMode::F_OK).await, InterceptDenied);
+  assert_err!(wo.access("memory:///perm/f.txt", AccessMode::R_OK).await, InterceptDenied);
+  assert_err!(wo.access("memory:///perm/f.txt", AccessMode::X_OK).await, InterceptDenied);
+  assert_err!(wo.access("memory:///perm/f.txt", AccessMode::R_OK | AccessMode::W_OK).await, InterceptDenied);
+}

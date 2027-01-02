@@ -1,12 +1,135 @@
 pub use cordis_integrity::{DirEntry, EntryType, Stats};
-use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, fmt, sync::Arc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::{
+  cmp::Ordering,
+  fmt,
+  ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign},
+  sync::Arc,
+};
 use url::Url;
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AccessMode {
-  #[default]
-  Write,
+
+/// Permission check flags for [`crate::Fs::access`], matching Node.js / POSIX `access(2)` modes
+/// (`F_OK`, `R_OK`, `W_OK`, `X_OK`) and bitwise combinations thereof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AccessMode(u8);
+
+impl AccessMode {
+  /// Check file existence (`F_OK`).
+  pub const F_OK: Self = Self(0);
+  /// Alias for [`Self::F_OK`].
+  pub const EXISTS: Self = Self::F_OK;
+  /// Check execute/search permission (`X_OK`).
+  pub const X_OK: Self = Self(1);
+  /// Alias for [`Self::X_OK`].
+  pub const EXECUTE: Self = Self::X_OK;
+  /// Check write permission (`W_OK`).
+  pub const W_OK: Self = Self(2);
+  /// Alias for [`Self::W_OK`].
+  pub const WRITE: Self = Self::W_OK;
+  /// Check read permission (`R_OK`).
+  pub const R_OK: Self = Self(4);
+  /// Alias for [`Self::R_OK`].
+  pub const READ: Self = Self::R_OK;
+  /// Check both read and write permissions (`R_OK | W_OK`).
+  pub const READ_WRITE: Self = Self(Self::R_OK.0 | Self::W_OK.0);
+  /// Check read, write, and execute permissions (`R_OK | W_OK | X_OK`).
+  pub const ALL: Self = Self(Self::R_OK.0 | Self::W_OK.0 | Self::X_OK.0);
+  /// Backward-compatible alias for [`Self::W_OK`].
+  #[allow(non_upper_case_globals)]
+  pub const Write: Self = Self::W_OK;
+
+  pub const fn bits(self) -> u8 {
+    self.0
+  }
+  pub const fn from_bits_truncate(bits: u8) -> Self {
+    Self(bits & Self::ALL.0)
+  }
+  pub const fn contains(self, other: Self) -> bool {
+    (self.0 & other.0) == other.0
+  }
+  pub const fn intersects(self, other: Self) -> bool {
+    (self.0 & other.0) != 0
+  }
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+  pub const fn intersection(self, other: Self) -> Self {
+    Self(self.0 & other.0)
+  }
+  pub const fn is_exists_only(self) -> bool {
+    self.0 == 0
+  }
+  pub const fn wants_read(self) -> bool {
+    self.contains(Self::R_OK)
+  }
+  pub const fn wants_write(self) -> bool {
+    self.contains(Self::W_OK)
+  }
+  pub const fn wants_execute(self) -> bool {
+    self.contains(Self::X_OK)
+  }
+}
+
+impl Default for AccessMode {
+  fn default() -> Self {
+    Self::W_OK
+  }
+}
+
+impl BitOr for AccessMode {
+  type Output = Self;
+  fn bitor(self, rhs: Self) -> Self {
+    Self(self.0 | rhs.0)
+  }
+}
+impl BitOrAssign for AccessMode {
+  fn bitor_assign(&mut self, rhs: Self) {
+    self.0 |= rhs.0;
+  }
+}
+impl BitAnd for AccessMode {
+  type Output = Self;
+  fn bitand(self, rhs: Self) -> Self {
+    Self(self.0 & rhs.0)
+  }
+}
+impl BitAndAssign for AccessMode {
+  fn bitand_assign(&mut self, rhs: Self) {
+    self.0 &= rhs.0;
+  }
+}
+
+impl Serialize for AccessMode {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u8(self.0)
+  }
+}
+
+impl<'de> Deserialize<'de> for AccessMode {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct AccessModeVisitor;
+    impl de::Visitor<'_> for AccessModeVisitor {
+      type Value = AccessMode;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an access mode bitmask (0..=7) or mode string (exists, read, write, execute)")
+      }
+      fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        if v <= u64::from(AccessMode::ALL.0) { Ok(AccessMode(v as u8)) } else { Err(E::custom(format!("invalid access mode bits: {v}"))) }
+      }
+      fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v.to_ascii_lowercase().as_str() {
+          "exists" | "f_ok" => Ok(AccessMode::F_OK),
+          "read" | "r_ok" => Ok(AccessMode::R_OK),
+          "write" | "w_ok" => Ok(AccessMode::W_OK),
+          "execute" | "exec" | "x_ok" => Ok(AccessMode::X_OK),
+          "rw" | "read_write" => Ok(AccessMode::READ_WRITE),
+          "all" | "rwx" => Ok(AccessMode::ALL),
+          _ => Err(E::custom(format!("invalid access mode: {v:?}"))),
+        }
+      }
+    }
+    deserializer.deserialize_any(AccessModeVisitor)
+  }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTimes {

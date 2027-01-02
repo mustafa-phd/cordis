@@ -431,9 +431,13 @@ impl Fs {
     Ok(DirRef::new(self.clone(), self.resolve_dir(p)?))
   }
   pub async fn access(&self, p: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
-    let req = match mode {
-      AccessMode::Write => FsPermissionSet::WRITE,
-    };
+    let mut req = FsPermissionSet::NONE;
+    if mode.is_exists_only() || mode.wants_read() || mode.wants_execute() {
+      req |= FsPermissionSet::READ;
+    }
+    if mode.wants_write() {
+      req |= FsPermissionSet::WRITE;
+    }
     self.run_op(p, req, |o| o.access, "access", true, move |prov, c, ctx| prov.access(c, mode, ctx)).await
   }
   pub async fn open(&self, p: impl Into<PathInput>, opts: OpenOptions) -> FsResult<OpenedFile> {

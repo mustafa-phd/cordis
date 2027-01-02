@@ -514,7 +514,6 @@ impl ConfineRootSet {
     }
   }
 
-  #[cfg(target_os = "linux")]
   fn widest(&self) -> Option<&Path> {
     self.0.first_key_value().map(|((_, p), _)| p.as_path())
   }
@@ -525,16 +524,6 @@ struct WatchTrieNode {
   recursive: bool,
   direct_confs: ConfineRootSet,
   rec_confs: ConfineRootSet,
-}
-
-impl WatchTrieNode {
-  fn narrowest_conf(&self) -> Option<PathBuf> {
-    match (self.direct_confs.0.last_key_value(), self.rec_confs.0.last_key_value()) {
-      (Some((a, _)), Some((b, _))) => Some(if a >= b { a.1.clone() } else { b.1.clone() }),
-      (Some((a, _)), None) | (None, Some((a, _))) => Some(a.1.clone()),
-      (None, None) => None,
-    }
-  }
 }
 
 struct WatchRefSet {
@@ -573,11 +562,6 @@ impl WatchRefSet {
     self.trie.find_deepest_ancestor(path, |n| n.recursive.then(|| n.path.clone()))
   }
 
-  fn confine_root_for(&self, path: &Path) -> Option<PathBuf> {
-    self.trie.find_deepest_ancestor(path, WatchTrieNode::narrowest_conf)
-  }
-
-  #[cfg(target_os = "linux")]
   fn wider_path<'a>(cur: Option<&'a Path>, cand: Option<&'a Path>) -> Option<&'a Path> {
     match (cur, cand) {
       (Some(a), Some(b)) => Some(if b.components().count() < a.components().count() { b } else { a }),
@@ -587,7 +571,6 @@ impl WatchRefSet {
     }
   }
 
-  #[cfg(target_os = "linux")]
   fn widest_confine_root_for(&self, path: &Path) -> Option<PathBuf> {
     let mut best: Option<&Path> = None;
     self.trie.visit_ancestors(path, |n, is_exact| {
@@ -1815,7 +1798,16 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
   let max_depth = if recursive { usize::MAX } else { 1 };
   let mut active_ancestors = FastHashSet::default();
   let mut scanned_dirs = 0usize;
+  let mut open_stack_dirs = 1usize;
   let mut stack = vec![ScanFrame::Enter { logical_dir: root.to_path_buf(), canon_dir: canon_start, depth: 0, dir_cap: Some(start_cap) }];
+  let try_preopen = |open_stack_dirs: &mut usize, open: &mut dyn FnMut() -> Option<CapDir>| -> Option<CapDir> {
+    if *open_stack_dirs >= MAX_OPEN_SCAN_DIRS {
+      return None;
+    }
+    let cap = open()?;
+    *open_stack_dirs += 1;
+    Some(cap)
+  };
   while let Some(frame) = stack.pop() {
     let (logical_dir, canon_dir, depth, dir_cap) = match frame {
       ScanFrame::Exit(canon_dir) => {
@@ -1823,6 +1815,9 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
         continue;
       }
       ScanFrame::Enter { logical_dir, canon_dir, depth, dir_cap } => {
+        if dir_cap.is_some() {
+          open_stack_dirs = open_stack_dirs.saturating_sub(1);
+        }
         if scanned_dirs >= MAX_KNOWN_DIRS {
           break;
         }
@@ -1862,16 +1857,14 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
         if target_meta.is_dir() {
           if !active_ancestors.contains(&canon_target) && !child_logical.starts_with(&canon_target) {
             if depth + 1 < max_depth {
-              let child_cap = if depth + 1 < MAX_OPEN_SCAN_DIRS {
+              let child_cap = try_preopen(&mut open_stack_dirs, &mut || {
                 if resolved.rel.as_os_str().is_empty() {
                   root_cap.try_clone().ok()
                 } else {
                   let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
                   resolved.rel.file_name().and_then(|leaf| open_dir_step(base, leaf, false).ok())
                 }
-              } else {
-                None
-              };
+              });
               stack.push(ScanFrame::Enter { logical_dir: child_logical, canon_dir: canon_target, depth: depth + 1, dir_cap: child_cap });
             } else {
               out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
@@ -1887,12 +1880,7 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
         let child_canon = canon_dir.join(&entry_name);
         if !active_ancestors.contains(&child_canon) {
           if depth + 1 < max_depth {
-            let child_cap = if depth + 1 < MAX_OPEN_SCAN_DIRS {
-              let Ok(cap) = open_dir_step(&dir_cap, &entry_name, false) else { continue };
-              Some(cap)
-            } else {
-              None
-            };
+            let child_cap = try_preopen(&mut open_stack_dirs, &mut || open_dir_step(&dir_cap, &entry_name, false).ok());
             stack.push(ScanFrame::Enter { logical_dir: child_logical, canon_dir: child_canon, depth: depth + 1, dir_cap: child_cap });
           } else {
             out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
@@ -2044,7 +2032,7 @@ impl ConfinedPollSlot {
     let eff_ms = effective_poll_interval_ms(poll_interval_ms);
     let new_min_ms = self.intervals.min_with(eff_ms);
     let covered = self.refs.has_recursive_ancestor(root);
-    let prev_conf = self.refs.confine_root_for(root);
+    let prev_conf = self.refs.widest_confine_root_for(root);
     let needs_watch = !covered && self.refs.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
     let has_subsumed = needs_watch && recursive;
     let mut subsumed = Vec::new();
@@ -2054,13 +2042,15 @@ impl ConfinedPollSlot {
     let shared = Arc::clone(self.ensure_worker(sink, new_min_ms)?);
     self.refs.record_add(root, recursive, Some(confine_root));
     self.intervals.add(eff_ms);
-    let next_conf = self.refs.confine_root_for(root);
+    let next_conf = self.refs.widest_confine_root_for(root);
     let effective_rec = self.refs.is_recursive(root);
-    let snapshot = (!covered && (needs_watch || next_conf != prev_conf)).then(|| {
-      let conf = next_conf.unwrap_or_else(|| confine_root.to_path_buf());
+    let snapshot = (needs_watch || next_conf != prev_conf).then(|| {
+      let conf = next_conf.clone().unwrap_or_else(|| confine_root.to_path_buf());
       let entries = scan_confined_tree(root, effective_rec, &conf, self.hasher_state.as_ref());
       ConfinedPollWatch { recursive: effective_rec, confine_root: conf, entries }
     });
+    let subsumed_to_remove: Vec<PathBuf> =
+      if snapshot.is_some() { subsumed.into_iter().filter(|(desc, _)| self.refs.widest_confine_root_for(desc) == next_conf).map(|(desc, _)| desc).collect() } else { Vec::new() };
     let wake = {
       let mut st = lock(&shared.0);
       let was_empty = st.watches.is_empty();
@@ -2068,7 +2058,7 @@ impl ConfinedPollSlot {
       st.interval_ms = new_min_ms;
       if let Some(watch) = snapshot {
         st.watches.insert(root.to_path_buf(), watch);
-        for (desc, _) in subsumed {
+        for desc in subsumed_to_remove {
           st.watches.remove(&desc);
         }
       }
@@ -2096,16 +2086,16 @@ impl ConfinedPollSlot {
 
   fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, confine_root: Option<&Path>) {
     self.intervals.remove(effective_poll_interval_ms(poll_interval_ms));
-    let prev_conf = self.refs.confine_root_for(root);
+    let prev_conf = self.refs.widest_confine_root_for(root);
     let (action, covered) = self.refs.decrement(root, recursive, confine_root);
     if self.refs.is_empty() {
       self.stop_worker();
       return;
     }
     let new_min_ms = self.intervals.min_or(DEFAULT_POLL_INTERVAL_MS);
-    let next_conf = self.refs.confine_root_for(root);
+    let next_conf = self.refs.widest_confine_root_for(root);
     let mut reseed = Vec::new();
-    if !covered {
+    let remove_root = if !covered {
       if matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
         if action == RemoveAction::Downgrade
           && let Some(conf) = next_conf
@@ -2116,17 +2106,30 @@ impl ConfinedPollSlot {
           let mut descendants = Vec::new();
           self.refs.maximal_descendants(root, &mut descendants);
           for (desc, desc_rec) in descendants {
-            if let Some(conf) = self.refs.confine_root_for(&desc) {
+            if let Some(conf) = self.refs.widest_confine_root_for(&desc) {
               reseed.push((desc, desc_rec, conf));
             }
           }
         }
-      } else if next_conf != prev_conf
-        && let Some(conf) = next_conf
-      {
-        reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
+        true
+      } else {
+        if next_conf != prev_conf
+          && let Some(conf) = next_conf
+        {
+          reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
+        }
+        false
       }
-    }
+    } else if action == RemoveAction::Unwatch {
+      true
+    } else if next_conf != prev_conf
+      && let Some(conf) = next_conf
+    {
+      reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
+      false
+    } else {
+      false
+    };
     let seeded: Vec<_> = reseed
       .into_iter()
       .map(|(p, rec, conf)| {
@@ -2137,7 +2140,7 @@ impl ConfinedPollSlot {
     if let Some(ref shared) = self.shared {
       let mut st = lock(&shared.0);
       st.interval_ms = new_min_ms;
-      if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+      if remove_root {
         st.watches.remove(root);
       }
       for (p, watch) in seeded {
