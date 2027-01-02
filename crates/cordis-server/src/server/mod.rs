@@ -124,9 +124,7 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
 }
 
 #[cfg(feature = "ssr")]
-fn validate_server_island_post_csrf(req: &Request) -> Res {
-  let ct_ok = req.header("content-type").is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-cordis-island")));
-  ensure!(ct_ok, ServerError::forbidden("Forbidden"));
+fn validate_server_island_same_origin(req: &Request) -> Res {
   if let Some(sfs) = req.header("sec-fetch-site") {
     let sfs = sfs.trim();
     ensure!(sfs.eq_ignore_ascii_case("same-origin") || sfs.eq_ignore_ascii_case("none"), ServerError::forbidden("Forbidden"));
@@ -140,11 +138,18 @@ fn validate_server_island_post_csrf(req: &Request) -> Res {
   Ok(())
 }
 
+#[cfg(feature = "ssr")]
+fn validate_server_island_post_csrf(req: &Request) -> Res {
+  let ct_ok = req.header("content-type").is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-cordis-island")));
+  ensure!(ct_ok, ServerError::forbidden("Forbidden"));
+  Ok(())
+}
+
 /// Builds an [`HttpMiddleware`] that dispatches deferred Server Island requests to `registry`.
 ///
-/// Accepts `GET`/`HEAD` (with optional `x-cordis-island-props` header) and `POST` (with
-/// `Content-Type: application/x-cordis-island` and encrypted props in the UTF-8 request body,
-/// falling back to `x-cordis-island-props`).
+/// Accepts same-origin `GET`/`HEAD` (with optional `x-cordis-island-props` header) and `POST`
+/// (with `Content-Type: application/x-cordis-island` and encrypted props in the UTF-8 request
+/// body, falling back to `x-cordis-island-props`).
 #[cfg(feature = "ssr")]
 pub fn server_island_handler(registry: cordis_ssr::ServerIslandRegistry) -> HttpMiddleware {
   let registry = Arc::new(registry);
@@ -159,6 +164,7 @@ pub fn server_island_handler(registry: cordis_ssr::ServerIslandRegistry) -> Http
       if !cordis_ssr::is_valid_server_island_name(name) || !registry.contains(name) {
         return Err(ServerError::not_found("Not Found"));
       }
+      validate_server_island_same_origin(&req)?;
       if method == "POST" {
         validate_server_island_post_csrf(&req)?;
       }

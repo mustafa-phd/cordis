@@ -527,76 +527,320 @@ async fn island_runtime_preserves_style_link_and_table_rows_on_swap() {
 
   let js = r#"
 const rt = process.env.CORDIS_RUNTIME_JS;
-function runSwapTest(useTemplate) {
-  const byTag = new Map();
-  class EventTarget {
-    constructor() { this._l = new Map(); }
-    addEventListener(t, fn) { (this._l.get(t) || this._l.set(t, []).get(t)).push(fn); }
-    removeEventListener() {}
-    dispatchEvent(ev) { for (const fn of [...(this._l.get(ev.type) || [])]) fn(ev); return true; }
-  }
-  class FakeNode extends EventTarget {
-    constructor(attrs = {}, html = '') {
-      super();
-      this._attrs = { ...attrs };
-      this.childNodes = [];
-      this.html = html;
-      this.isConnected = false;
-    }
-    get firstChild() { return this.childNodes[0] || null; }
-    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
-    removeChild(ch) { const i = this.childNodes.indexOf(ch); if (i >= 0) this.childNodes.splice(i, 1); return ch; }
-    appendChild(ch) { this.childNodes.push(ch); return ch; }
-    replaceChildren(...nodes) {
-      this.childNodes = [];
-      for (const n of nodes) {
-        if (n && Array.isArray(n._fragNodes)) {
-          for (const ch of n._fragNodes) this.childNodes.push(ch);
-        } else {
-          this.childNodes.push(n);
-        }
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const RAW_TEXT_TAGS = new Set(['style', 'script']);
+
+function isSpace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+function isAsciiAlpha(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+function isTagChar(ch) {
+  const c = ch.charCodeAt(0);
+  return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':';
+}
+function isAttrChar(ch) {
+  return !isSpace(ch) && ch !== '=' && ch !== '>' && ch !== '/' && ch !== '"' && ch !== "'";
+}
+function findClosingRawTag(html, from, tagName) {
+  const target = '</' + tagName;
+  const len = html.length;
+  for (let i = from; i + target.length <= len; i++) {
+    if (html[i] !== '<' || html[i + 1] !== '/') continue;
+    let matched = true;
+    for (let k = 2; k < target.length; k++) {
+      if (html[i + k].toLowerCase() !== target[k]) {
+        matched = false;
+        break;
       }
     }
+    if (!matched) continue;
+    const afterIdx = i + target.length;
+    if (afterIdx >= len || isSpace(html[afterIdx]) || html[afterIdx] === '>' || html[afterIdx] === '/') {
+      let gt = afterIdx;
+      while (gt < len && html[gt] !== '>') gt++;
+      return { start: i, end: gt < len ? gt + 1 : len };
+    }
   }
-  class FakeDOMParser {
-    parseFromString(html) {
-      // Simulate browser DOMParser hoisting <style> and <link> into doc.head and leaving body nodes in doc.body.
-      const headNodes = [], bodyNodes = [];
-      const styleM = html.match(/<style[^>]*>[\s\S]*?<\/style>/g) || [];
-      const linkM = html.match(/<link[^>]*>/g) || [];
-      for (const s of styleM) headNodes.push(new FakeNode({}, s));
-      for (const l of linkM) headNodes.push(new FakeNode({}, l));
-      const rest = html.replace(/<style[^>]*>[\s\S]*?<\/style>/g, '').replace(/<link[^>]*>/g, '');
-      if (rest) bodyNodes.push(new FakeNode({}, rest));
-      return { head: { childNodes: headNodes }, body: { childNodes: bodyNodes } };
+  return null;
+}
+
+class MiniEventTarget {
+  constructor() { this._l = new Map(); }
+  addEventListener(t, fn) { (this._l.get(t) || this._l.set(t, []).get(t)).push(fn); }
+  removeEventListener() {}
+  dispatchEvent(ev) { for (const fn of [...(this._l.get(ev.type) || [])]) fn(ev); return true; }
+}
+
+class MiniNode extends MiniEventTarget {
+  constructor(nodeType, tagName = '', attrs = null, text = '') {
+    super();
+    this.nodeType = nodeType;
+    this.tagName = tagName ? tagName.toUpperCase() : '';
+    this._attrs = Object.create(null);
+    if (attrs) {
+      for (const k of Object.keys(attrs)) this._attrs[k.toLowerCase()] = String(attrs[k]);
+    }
+    this.nodeValue = text;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.isConnected = false;
+    this.inert = false;
+    this._executed = false;
+    if (this.tagName === 'TEMPLATE') {
+      this.content = new MiniNode(11);
+    }
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get textContent() {
+    if (this.nodeType === 3 || this.nodeType === 8) return this.nodeValue;
+    let out = '';
+    for (const ch of this.childNodes) out += ch.textContent;
+    return out;
+  }
+  getAttribute(k) {
+    const lk = k.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this._attrs, lk) ? this._attrs[lk] : null;
+  }
+  hasAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, k.toLowerCase());
+  }
+  setAttribute(k, v) {
+    this._attrs[k.toLowerCase()] = String(v);
+  }
+  removeChild(ch) {
+    const i = this.childNodes.indexOf(ch);
+    if (i >= 0) {
+      this.childNodes.splice(i, 1);
+      ch.parentNode = null;
+    }
+    return ch;
+  }
+  appendChild(ch) {
+    if (ch.nodeType === 11) {
+      const moved = ch.childNodes.slice();
+      ch.childNodes.length = 0;
+      for (const m of moved) {
+        m.parentNode = this;
+        this.childNodes.push(m);
+      }
+      return ch;
+    }
+    if (ch.parentNode && ch.parentNode !== this) ch.parentNode.removeChild(ch);
+    ch.parentNode = this;
+    this.childNodes.push(ch);
+    return ch;
+  }
+  replaceChildren(...nodes) {
+    for (const prev of this.childNodes) prev.parentNode = null;
+    this.childNodes = [];
+    for (const n of nodes) {
+      if (n) this.appendChild(n);
+    }
+  }
+  cloneNode(deep = false) {
+    const copy = new MiniNode(this.nodeType, this.tagName, this._attrs, this.nodeValue);
+    copy.inert = this.inert;
+    copy._executed = this._executed;
+    if (deep) {
+      if (this.tagName === 'TEMPLATE' && this.content) {
+        for (const ch of this.content.childNodes) copy.content.appendChild(ch.cloneNode(true));
+      }
+      for (const ch of this.childNodes) copy.appendChild(ch.cloneNode(true));
+    }
+    return copy;
+  }
+  serialize() {
+    if (this.nodeType === 3) return this.nodeValue;
+    if (this.nodeType === 8) return '<!--' + this.nodeValue + '-->';
+    if (this.nodeType === 11) return this.childNodes.map((c) => c.serialize()).join('');
+    const tag = this.tagName.toLowerCase();
+    let attrs = '';
+    for (const k of Object.keys(this._attrs)) {
+      attrs += ' ' + k + '="' + this._attrs[k] + '"';
+    }
+    if (VOID_TAGS.has(tag)) return '<' + tag + attrs + '>';
+    const inner = this.tagName === 'TEMPLATE' && this.content
+      ? this.content.serialize()
+      : this.childNodes.map((c) => c.serialize()).join('');
+    return '<' + tag + attrs + '>' + inner + '</' + tag + '>';
+  }
+}
+
+function parseHtmlFragment(html) {
+  const root = new MiniNode(11);
+  const stack = [{ tag: '#root', container: root }];
+  const len = html.length;
+  let i = 0;
+
+  const pushText = (txt) => {
+    if (!txt) return;
+    stack[stack.length - 1].container.appendChild(new MiniNode(3, '', null, txt));
+  };
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      pushText(html.slice(i));
+      break;
+    }
+    if (lt > i) {
+      pushText(html.slice(i, lt));
+      i = lt;
+    }
+    // Comment: <!-- ... -->
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      if (end === -1) {
+        stack[stack.length - 1].container.appendChild(new MiniNode(8, '', null, html.slice(i + 4)));
+        break;
+      }
+      stack[stack.length - 1].container.appendChild(new MiniNode(8, '', null, html.slice(i + 4, end)));
+      i = end + 3;
+      continue;
+    }
+    // Closing tag: </name>
+    if (i + 1 < len && html[i + 1] === '/') {
+      let j = i + 2;
+      while (j < len && isTagChar(html[j])) j++;
+      const closeName = html.slice(i + 2, j).toLowerCase();
+      while (j < len && html[j] !== '>') j++;
+      i = j < len ? j + 1 : len;
+      if (closeName) {
+        for (let s = stack.length - 1; s >= 1; s--) {
+          if (stack[s].tag === closeName) {
+            stack.length = s;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    // Start tag: <name ...>
+    if (i + 1 < len && isAsciiAlpha(html[i + 1])) {
+      let j = i + 1;
+      while (j < len && isTagChar(html[j])) j++;
+      const tagName = html.slice(i + 1, j).toLowerCase();
+      const attrs = Object.create(null);
+      let selfClosing = false;
+      while (j < len) {
+        while (j < len && isSpace(html[j])) j++;
+        if (j >= len) break;
+        if (html[j] === '>') {
+          j++;
+          break;
+        }
+        if (html[j] === '/' && j + 1 < len && html[j + 1] === '>') {
+          selfClosing = true;
+          j += 2;
+          break;
+        }
+        const nameStart = j;
+        while (j < len && isAttrChar(html[j])) j++;
+        const attrName = html.slice(nameStart, j).toLowerCase();
+        if (!attrName) {
+          j++;
+          continue;
+        }
+        while (j < len && isSpace(html[j])) j++;
+        let attrVal = '';
+        if (j < len && html[j] === '=') {
+          j++;
+          while (j < len && isSpace(html[j])) j++;
+          if (j < len && (html[j] === '"' || html[j] === "'")) {
+            const quote = html[j++];
+            const valStart = j;
+            while (j < len && html[j] !== quote) j++;
+            attrVal = html.slice(valStart, j);
+            if (j < len && html[j] === quote) j++;
+          } else {
+            const valStart = j;
+            while (j < len && !isSpace(html[j]) && html[j] !== '>') j++;
+            attrVal = html.slice(valStart, j);
+          }
+        }
+        attrs[attrName] = attrVal;
+      }
+      i = j;
+      const el = new MiniNode(1, tagName, attrs);
+      if (tagName === 'script') {
+        el.inert = true;
+        el._executed = false;
+      }
+      stack[stack.length - 1].container.appendChild(el);
+
+      if (RAW_TEXT_TAGS.has(tagName) && !selfClosing) {
+        const closeMatch = findClosingRawTag(html, i, tagName);
+        if (closeMatch) {
+          if (closeMatch.start > i) {
+            el.appendChild(new MiniNode(3, '', null, html.slice(i, closeMatch.start)));
+          }
+          i = closeMatch.end;
+        } else {
+          if (i < len) el.appendChild(new MiniNode(3, '', null, html.slice(i)));
+          i = len;
+        }
+      } else if (!selfClosing && !VOID_TAGS.has(tagName)) {
+        const container = tagName === 'template' ? el.content : el;
+        stack.push({ tag: tagName, container });
+      }
+      continue;
+    }
+    // Stray '<' treated as literal text.
+    pushText('<');
+    i++;
+  }
+  return root;
+}
+
+function runSwapTest(useTemplate, payload) {
+  const byTag = new Map();
+  class MiniHTMLElement extends MiniNode {
+    constructor(attrs = {}) { super(1, 'cordis-island', attrs); }
+  }
+  class TokenizerDOMParser {
+    parseFromString(html, mime) {
+      assert.equal(mime, 'text/html');
+      const frag = parseHtmlFragment(html);
+      const head = new MiniNode(1, 'head');
+      const body = new MiniNode(1, 'body');
+      for (const ch of frag.childNodes.slice()) {
+        if (ch.nodeType === 1 && (ch.tagName === 'STYLE' || ch.tagName === 'LINK')) {
+          head.appendChild(ch);
+        } else {
+          body.appendChild(ch);
+        }
+      }
+      return { head, body };
     }
   }
   const doc = {
     readyState: 'complete',
     currentScript: { remove() {} },
     addEventListener() {},
-    importNode: (n) => n,
+    importNode: (n, deep) => n.cloneNode(!!deep),
     createElement: useTemplate
       ? (tag) => {
-          if (tag !== 'template') return new FakeNode();
-          const tp = {
-            content: { _fragNodes: [] },
-            set innerHTML(h) {
-              // HTML5 <template> preserves <style>, <link>, <tr>, <td> without stripping or hoisting.
-              const parts = h.match(/<style[^>]*>[\s\S]*?<\/style>|<link[^>]*>|<tr[^>]*>[\s\S]*?<\/tr>/g) || [h];
-              tp.content._fragNodes = parts.map((p) => new FakeNode({}, p));
-            },
-          };
-          return tp;
+          const el = new MiniNode(1, tag);
+          if (tag === 'template') {
+            Object.defineProperty(el, 'innerHTML', {
+              set(h) {
+                const parsed = parseHtmlFragment(h);
+                el.content.replaceChildren(...parsed.childNodes.slice());
+              },
+            });
+          }
+          return el;
         }
       : undefined,
   };
   const customElements = { get: (n) => byTag.get(n), define: (n, c) => byTag.set(n, c) };
-  const payload = '<style>.x{color:red}</style><link rel="stylesheet" href="/a.css"><tr><td>Cell 1</td><td>Cell 2</td></tr>';
   const sandbox = {
     console, URL, location: { origin: 'https://shop.example' },
     encodeURIComponent, Uint8Array, Set, Promise, Object, CustomEvent,
-    HTMLElement: FakeNode, DOMParser: FakeDOMParser,
+    HTMLElement: MiniHTMLElement, DOMParser: TokenizerDOMParser,
     fetch: async () => ({ ok: true, status: 200, text: async () => payload }),
     document: doc, customElements,
     setTimeout: (fn) => fn(), clearTimeout: () => {},
@@ -607,22 +851,80 @@ function runSwapTest(useTemplate) {
   const el = new Ctor({ 'data-cordis-island': 'rows', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/rows' });
   el.isConnected = true;
   el.connectedCallback();
-  return el;
+  return { el, sandbox };
 }
-(async () => {
-  const elTmpl = runSwapTest(true);
-  const elDomParser = runSwapTest(false);
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-  const tmplHtml = elTmpl.childNodes.map((n) => n.html).join('');
-  assert.ok(tmplHtml.includes('<style>.x{color:red}</style>'), 'template path must preserve <style>');
-  assert.ok(tmplHtml.includes('<link rel="stylesheet" href="/a.css">'), 'template path must preserve <link>');
-  assert.ok(tmplHtml.includes('<tr><td>Cell 1</td><td>Cell 2</td></tr>'), 'template path must preserve <tr>/<td>');
 
-  const dpHtml = elDomParser.childNodes.map((n) => n.html).join('');
-  assert.ok(dpHtml.includes('<style>.x{color:red}</style>'), 'DOMParser fallback must preserve <style> from doc.head');
-  assert.ok(dpHtml.includes('<link rel="stylesheet" href="/a.css">'), 'DOMParser fallback must preserve <link> from doc.head');
-  assert.ok(dpHtml.includes('<tr><td>Cell 1</td><td>Cell 2</td></tr>'), 'DOMParser fallback must preserve body nodes');
+(async () => {
+  const richPayload =
+    '<style nonce="n-123">.x{color:red} /* <span>raw-not-tag</span> */</style>' +
+    '<link rel="stylesheet" href="/a.css" nonce="n-123">' +
+    '<tr><td>Cell 1</td><td>Cell 2</td></tr>' +
+    '<template id="nested-tpl"><span data-inner="yes">Inside Template</span><script nonce="n-123">window.__ran = true;</script></template>' +
+    '<script nonce="n-123">if (a < b && c > d) { window.__ran = true; }</script>';
+
+  for (const useTemplate of [true, false]) {
+    const label = useTemplate ? 'template' : 'DOMParser';
+    const { el, sandbox } = runSwapTest(useTemplate, richPayload);
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(sandbox.__ran, undefined, label + ': inert <script> must never execute');
+
+    const byTag = (name) => el.childNodes.find((n) => n.nodeType === 1 && n.tagName === name);
+    const styleEl = byTag('STYLE');
+    assert.ok(styleEl, label + ': must preserve <style>');
+    assert.equal(styleEl.getAttribute('nonce'), 'n-123', label + ': <style> nonce must be preserved');
+    assert.equal(styleEl.childNodes.length, 1, label + ': <style> raw text must not parse inner tags');
+    assert.equal(styleEl.textContent, '.x{color:red} /* <span>raw-not-tag</span> */');
+
+    const linkEl = byTag('LINK');
+    assert.ok(linkEl, label + ': must preserve <link>');
+    assert.equal(linkEl.getAttribute('rel'), 'stylesheet');
+    assert.equal(linkEl.getAttribute('href'), '/a.css');
+    assert.equal(linkEl.getAttribute('nonce'), 'n-123', label + ': <link> nonce must be preserved');
+
+    const trEl = byTag('TR');
+    assert.ok(trEl, label + ': must preserve <tr>');
+    assert.equal(trEl.childNodes.length, 2, label + ': <tr> must preserve both <td> children');
+    assert.equal(trEl.childNodes[0].tagName, 'TD');
+    assert.equal(trEl.childNodes[0].textContent, 'Cell 1');
+    assert.equal(trEl.childNodes[1].tagName, 'TD');
+    assert.equal(trEl.childNodes[1].textContent, 'Cell 2');
+
+    const nestedTpl = byTag('TEMPLATE');
+    assert.ok(nestedTpl, label + ': must preserve nested <template>');
+    assert.equal(nestedTpl.getAttribute('id'), 'nested-tpl');
+    assert.equal(nestedTpl.childNodes.length, 0, label + ': nested <template> children live in .content');
+    assert.equal(nestedTpl.content.childNodes.length, 2);
+    assert.equal(nestedTpl.content.childNodes[0].tagName, 'SPAN');
+    assert.equal(nestedTpl.content.childNodes[0].getAttribute('data-inner'), 'yes');
+    assert.equal(nestedTpl.content.childNodes[0].textContent, 'Inside Template');
+    const nestedScript = nestedTpl.content.childNodes[1];
+    assert.equal(nestedScript.tagName, 'SCRIPT');
+    assert.equal(nestedScript.inert, true, label + ': script inside nested <template> must be inert');
+    assert.equal(nestedScript.getAttribute('nonce'), 'n-123');
+
+    const scriptEl = byTag('SCRIPT');
+    assert.ok(scriptEl, label + ': must preserve top-level <script> node as inert');
+    assert.equal(scriptEl.inert, true, label + ': top-level <script> must be marked inert');
+    assert.equal(scriptEl._executed, false);
+    assert.equal(scriptEl.getAttribute('nonce'), 'n-123', label + ': <script> nonce must be preserved');
+    assert.equal(scriptEl.textContent, 'if (a < b && c > d) { window.__ran = true; }', label + ': raw <script> boundary must preserve < and >');
+  }
+
+  // Malformed / unclosed tags across both <template> and DOMParser paths.
+  const malformedPayload = '<div class="wrap"><span data-k="v">Unclosed text</td><p>Sibling OK</p></div><style nonce="n-m">.unclosed{display:block}';
+  for (const useTemplate of [true, false]) {
+    const label = useTemplate ? 'template-malformed' : 'DOMParser-malformed';
+    const { el } = runSwapTest(useTemplate, malformedPayload);
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const serialized = el.childNodes.map((n) => n.serialize()).join('');
+    assert.ok(serialized.includes('<div class="wrap">'), label + ': wrapper div preserved: ' + serialized);
+    assert.ok(serialized.includes('<span data-k="v">Unclosed text'), label + ': unclosed span preserved: ' + serialized);
+    assert.ok(serialized.includes('<p>Sibling OK</p>'), label + ': sibling paragraph preserved: ' + serialized);
+    assert.ok(serialized.includes('<style nonce="n-m">.unclosed{display:block}</style>'), label + ': unclosed raw-text style preserved: ' + serialized);
+  }
 })().catch((err) => { console.error(err); process.exit(1); });
 "#;
 
