@@ -1,6 +1,6 @@
 //! Bidirectional conversions and [`IntoResponse`] implementations for the standard `http` crate.
 
-use super::{Extensions, HttpError, HttpHeaders, IntoResponse, Method, Request, Response, Scheme};
+use super::{Extensions, HttpError, HttpHeaders, IntoResponse, IntoResponseParts, Method, Request, Response, ResponseParts, Scheme, merge_headers_replace};
 use alloc::{format, string::String, vec::Vec};
 
 macro_rules! map_http_enum {
@@ -192,6 +192,50 @@ impl<R: IntoResponse> IntoResponse for (::http::StatusCode, R) {
     self.1.into_response().status(self.0.as_u16())
   }
 }
+
+impl IntoResponseParts for ::http::HeaderMap {
+  type Error = HttpError;
+
+  fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    let headers = headers_from_http_map(&self)?;
+    merge_headers_replace(res.headers_mut(), headers);
+    Ok(res)
+  }
+}
+
+impl IntoResponse for ::http::HeaderMap {
+  fn into_response(self) -> Response {
+    match headers_from_http_map(&self) {
+      Ok(headers) => Response { status: 200, headers, body: Vec::new(), trailers: None },
+      Err(err) => err.to_response(),
+    }
+  }
+}
+
+macro_rules! impl_http_status_response_tuples {
+  ($($($ty:ident => $var:ident),+);+ $(;)?) => {
+    $(
+      impl<$($ty: IntoResponseParts,)+ R: IntoResponse> IntoResponse for (::http::StatusCode, $($ty,)+ R) {
+        fn into_response(self) -> Response {
+          let (status, $($var,)+ res) = self;
+          let parts = ResponseParts::new(res.into_response());
+          $(let parts = match $var.into_response_parts(parts) {
+            Ok(p) => p,
+            Err(err) => return err.into_response(),
+          };)+
+          parts.into_response().status(status.as_u16())
+        }
+      }
+    )+
+  };
+}
+
+impl_http_status_response_tuples!(
+  T1 => t1;
+  T1 => t1, T2 => t2;
+  T1 => t1, T2 => t2, T3 => t3;
+  T1 => t1, T2 => t2, T3 => t3, T4 => t4;
+);
 
 impl<B: Into<Vec<u8>>> IntoResponse for ::http::Response<B> {
   fn into_response(self) -> Response {

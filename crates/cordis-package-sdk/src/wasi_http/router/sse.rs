@@ -120,10 +120,10 @@ pub struct Event {
   comment: Option<String>,
 }
 
-fn push_sanitized_line(out: &mut String, prefix: &str, value: &str, strip_nul: bool) {
+fn push_sanitized_line(out: &mut String, prefix: &str, value: &str) {
   out.push_str(prefix);
   for ch in value.chars() {
-    if ch == '\r' || ch == '\n' || (strip_nul && ch == '\0') {
+    if ch == '\r' || ch == '\n' {
       continue;
     }
     out.push(ch);
@@ -179,7 +179,7 @@ impl Event {
     self
   }
 
-  /// Sets the `id:` field (CR/LF/NUL characters are stripped per the SSE specification).
+  /// Sets the `id:` field (per the SSE specification, IDs containing NUL are omitted on format; CR/LF are stripped to prevent frame injection).
   #[inline]
   pub fn id(mut self, id: impl Into<String>) -> Self {
     self.id = Some(id.into());
@@ -206,11 +206,13 @@ impl Event {
     if let Some(comment) = &self.comment {
       push_multiline(out, ":", comment);
     }
-    if let Some(id) = &self.id {
-      push_sanitized_line(out, "id: ", id, true);
+    if let Some(id) = &self.id
+      && !id.contains('\0')
+    {
+      push_sanitized_line(out, "id: ", id);
     }
     if let Some(event) = &self.event {
-      push_sanitized_line(out, "event: ", event, false);
+      push_sanitized_line(out, "event: ", event);
     }
     if let Some(ms) = self.retry_ms {
       let _ = writeln!(out, "retry: {ms}");

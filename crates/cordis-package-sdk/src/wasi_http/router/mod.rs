@@ -10,9 +10,50 @@ pub(super) use normalize::percent_decode;
 use normalize::{canonical_static_path, normalize_request_in_place};
 pub use sse::{Body, EVENT_STREAM_CONTENT_TYPE, Event, Sse, SseWriter};
 use trie::{
-  HandlerKind, MatchCache, PathPrefix, RouteHandler, RouteNode, build_params, combine_param_names, find_handler, format_allow_header, insert_handler, insert_static_child, match_dynamic,
+  CaptureBuf, HandlerKind, MatchState, PathPrefix, RouteHandler, RouteNode, build_params, combine_param_names, find_handler, format_allow_header, insert_handler, insert_static_child, match_dynamic,
   merge_route_node, record_allowed, walk_or_insert_trie,
 };
+
+const DEFERRED_STREAMING_SENTINEL: &str = "\0cordis-deferred-streaming";
+
+struct DeferredStreaming<'a, S> {
+  token: u64,
+  req: Request,
+  handler: &'a BoxedStreamingHandler<S>,
+  params: Params,
+}
+
+struct StreamingContext<'a, S> {
+  streaming_body: RefCell<Option<IncomingBodyStream>>,
+  deferred: RefCell<Option<DeferredStreaming<'a, S>>>,
+  next_token: Cell<u64>,
+}
+
+impl<'a, S> StreamingContext<'a, S> {
+  fn new(body: IncomingBodyStream) -> Self {
+    Self { streaming_body: RefCell::new(Some(body)), deferred: RefCell::new(None), next_token: Cell::new(0) }
+  }
+
+  fn clear_deferred(&self) {
+    *self.deferred.borrow_mut() = None;
+  }
+
+  fn defer(&self, req: Request, handler: &'a BoxedStreamingHandler<S>, params: Params) -> Response {
+    let token = self.next_token.get() + 1;
+    self.next_token.set(token);
+    *self.deferred.borrow_mut() = Some(DeferredStreaming { token, req, handler, params });
+    Response::new(200, Vec::new()).header(DEFERRED_STREAMING_SENTINEL, alloc::format!("{token}"))
+  }
+
+  fn read_body_for_buffered(&self, req: &mut Request, limit: usize) -> Result<(), HttpError> {
+    if req.body.is_empty()
+      && let Some(mut body) = self.streaming_body.borrow_mut().take()
+    {
+      req.body = body.read_to_end(limit)?;
+    }
+    Ok(())
+  }
+}
 
 pub(super) type BoxedHandler<S> = Box<dyn Fn(Request, Params, &S) -> Response>;
 pub(super) type BoxedStreamingHandler<S> = Box<dyn Fn(StreamingRequest, Params, &S, ResponseWriter) -> Result<(), HttpError>>;
@@ -59,16 +100,24 @@ impl Params {
 pub struct Next<'a, S = ()> {
   router: &'a Router<S>,
   index: usize,
-  prev_path: &'a str,
   is_head: &'a Cell<bool>,
-  deferred_streaming: Option<&'a RefCell<Option<Request>>>,
+  streaming: Option<&'a StreamingContext<'a, S>>,
 }
+
+impl<S> Clone for Next<'_, S> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<S> Copy for Next<'_, S> {}
 
 impl<S> Next<'_, S> {
   /// Runs the next middleware in the chain, or dispatches to the matched route handler.
   #[inline]
   pub fn run(self, req: Request) -> Response {
-    self.router.run_middleware(self.index, req, self.prev_path, self.is_head, self.deferred_streaming)
+    self.router.run_middleware(self.index, req, self.is_head, self.streaming)
   }
 
   /// Returns a shared reference to the [`Router`]'s state.
@@ -87,7 +136,6 @@ pub struct Router<S = ()> {
   root: RouteNode<S>,
   node_count: usize,
   has_dynamic: bool,
-  has_wildcard_children: bool,
   middlewares: Vec<MiddlewareEntry<S>>,
   fallbacks: Vec<(Option<PathPrefix>, BoxedFallback<S>)>,
   max_request_body_bytes: usize,
@@ -120,7 +168,6 @@ impl<S> Router<S> {
       root: RouteNode::new(0),
       node_count: 1,
       has_dynamic: false,
-      has_wildcard_children: false,
       middlewares: Vec::new(),
       fallbacks: Vec::new(),
       max_request_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
@@ -158,7 +205,7 @@ impl<S> Router<S> {
     }
 
     self.has_dynamic = true;
-    let (node, param_names, _) = walk_or_insert_trie(&mut self.root, &segs, &mut self.node_count, &mut self.has_wildcard_children);
+    let (node, param_names) = walk_or_insert_trie(&mut self.root, &segs, &mut self.node_count);
     insert_handler(node.handlers.as_mut(), method, param_names.into_boxed_slice(), kind);
     self
   }
@@ -317,15 +364,11 @@ impl<S> Router<S> {
     if prefix_is_dynamic {
       if !sub.static_routes.is_empty() || sub.has_dynamic {
         self.has_dynamic = true;
-        self.has_wildcard_children |= sub.has_wildcard_children;
-        let (node, prefix_params, seen_wildcard) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count, &mut self.has_wildcard_children);
+        let (node, prefix_params) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count);
         let prefix_params_slice = prefix_params.as_slice();
         for (sub_path, handlers) in sub.static_routes {
           let mut target = &mut *node;
           for seg in sub_path.split('/').filter(|s| !s.is_empty()) {
-            if seen_wildcard {
-              self.has_wildcard_children = true;
-            }
             target = insert_static_child(target, seg, &mut self.node_count);
           }
           for h in handlers {
@@ -334,9 +377,6 @@ impl<S> Router<S> {
           }
         }
         if sub.has_dynamic {
-          if seen_wildcard && sub.root.has_children() {
-            self.has_wildcard_children = true;
-          }
           merge_route_node(node, sub.root, &mut self.node_count, prefix_params_slice);
         }
       }
@@ -364,11 +404,7 @@ impl<S> Router<S> {
       }
       if sub.has_dynamic {
         self.has_dynamic = true;
-        self.has_wildcard_children |= sub.has_wildcard_children;
-        let (node, prefix_params, seen_wildcard) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count, &mut self.has_wildcard_children);
-        if seen_wildcard && sub.root.has_children() {
-          self.has_wildcard_children = true;
-        }
+        let (node, prefix_params) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count);
         merge_route_node(node, sub.root, &mut self.node_count, &prefix_params);
       }
     }
@@ -418,10 +454,9 @@ impl<S> Router<S> {
         }
       }
       let segs: &[&str] = heap_segs.as_deref().unwrap_or(&stack_segs[..seg_len]);
-      let mut captures = Vec::new();
-      let mut cache = self.has_wildcard_children.then(|| MatchCache::new(self.node_count, segs.len()));
-      if let Some(handler) = match_dynamic(&self.root, segs, 0, method, &mut captures, &mut allowed, &mut cache) {
-        return RouteMatch::Hit(handler, build_params(&handler.param_names, &captures));
+      let mut st = MatchState { segs, method, node_count: self.node_count, captures: CaptureBuf::new(), allowed: &mut allowed, cache: None };
+      if let Some(handler) = match_dynamic(&self.root, 0, &mut st) {
+        return RouteMatch::Hit(handler, build_params(&handler.param_names, st.captures.as_slice()));
       }
     }
 
@@ -435,36 +470,44 @@ impl<S> Router<S> {
     self.fallbacks.iter().filter(|(p, _)| p.as_ref().is_none_or(|pre| pre.matches(normalized))).max_by_key(|(p, _)| p.as_ref().map_or((0, 0, 0), PathPrefix::specificity)).map(|(_, fb)| fb)
   }
 
-  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str, is_head: &Cell<bool>, deferred_streaming: Option<&RefCell<Option<Request>>>) -> Response {
-    if req.path() != prev_path {
-      if normalize_request_in_place(&mut req).is_err() {
-        return Response::bad_request("Bad Request");
+  fn run_middleware<'a>(&'a self, index: usize, mut req: Request, is_head: &'a Cell<bool>, streaming: Option<&'a StreamingContext<'a, S>>) -> Response {
+    if index > 0 && normalize_request_in_place(&mut req).is_err() {
+      if let Some(ctx) = streaming {
+        ctx.clear_deferred();
       }
-      let next_path = String::from(req.path());
-      return self.run_middleware(index, req, &next_path, is_head, deferred_streaming);
+      return Response::bad_request("Bad Request");
     }
     let mut idx = index;
     while let Some(entry) = self.middlewares.get(idx) {
-      if entry.prefix.as_ref().is_none_or(|p| p.matches(prev_path)) {
-        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path, is_head, deferred_streaming });
+      let matches = entry.prefix.as_ref().is_none_or(|p| p.matches(req.path()));
+      if matches {
+        return (entry.handler)(req, Next { router: self, index: idx + 1, is_head, streaming });
       }
       idx += 1;
     }
-    self.dispatch_normalized(req, is_head, deferred_streaming)
+    self.dispatch_normalized(req, is_head, streaming)
   }
 
-  fn dispatch_normalized(&self, req: Request, is_head: &Cell<bool>, deferred_streaming: Option<&RefCell<Option<Request>>>) -> Response {
+  fn dispatch_normalized<'a>(&'a self, mut req: Request, is_head: &Cell<bool>, streaming: Option<&StreamingContext<'a, S>>) -> Response {
+    if let Some(ctx) = streaming {
+      ctx.clear_deferred();
+    }
     if req.method == Method::Head {
       is_head.set(true);
     }
-    let normalized = req.path();
-    match self.match_route(normalized, &req.method) {
+    match self.match_route(req.path(), &req.method) {
       RouteMatch::Hit(handler, params) => match &handler.handler {
-        HandlerKind::Buffered(h) => h(req, params, &self.state),
+        HandlerKind::Buffered(h) => {
+          if let Some(ctx) = streaming
+            && let Err(err) = ctx.read_body_for_buffered(&mut req, self.max_request_body_bytes)
+          {
+            return err.to_response();
+          }
+          h(req, params, &self.state)
+        }
         HandlerKind::Streaming(h) => {
-          if let Some(slot) = deferred_streaming {
-            *slot.borrow_mut() = Some(req);
-            return Response::new(200, Vec::new());
+          if let Some(ctx) = streaming {
+            return ctx.defer(req, h, params);
           }
           #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
           {
@@ -478,7 +521,18 @@ impl<S> Router<S> {
         }
       },
       RouteMatch::MethodNotAllowed(allow) => Response::method_not_allowed("Method Not Allowed").header("allow", allow),
-      RouteMatch::NotFound => self.find_fallback(normalized).map_or_else(|| Response::not_found("Not Found"), |fb| fb(req, &self.state)),
+      RouteMatch::NotFound => {
+        if let Some(fb) = self.find_fallback(req.path()) {
+          if let Some(ctx) = streaming
+            && let Err(err) = ctx.read_body_for_buffered(&mut req, self.max_request_body_bytes)
+          {
+            return err.to_response();
+          }
+          fb(req, &self.state)
+        } else {
+          Response::not_found("Not Found")
+        }
+      }
     }
   }
 
@@ -491,8 +545,7 @@ impl<S> Router<S> {
     } else if self.middlewares.is_empty() {
       self.dispatch_normalized(req, &is_head, None)
     } else {
-      let normalized_path = String::from(req.path());
-      self.run_middleware(0, req, &normalized_path, &is_head, None)
+      self.run_middleware(0, req, &is_head, None)
     };
     if is_head.get() {
       resp.body.clear();
@@ -503,10 +556,13 @@ impl<S> Router<S> {
 
   /// Dispatches an incoming [`StreamingRequest`] directly to a [`ResponseWriter`].
   ///
-  /// Streaming and SSE routes execute without buffering request or response bodies;
-  /// buffered routes read the request body up to [`Self::max_request_body_bytes`] and
-  /// send their response through `writer`.
+  /// Streaming and SSE routes execute without buffering request or response bodies
+  /// (even when middleware is registered); buffered routes lazily read the request body
+  /// up to [`Self::max_request_body_bytes`] and send their response through `writer`.
   pub fn handle_streaming(&self, mut req: StreamingRequest, mut writer: ResponseWriter) -> Result<(), HttpError> {
+    if req.method == Method::Head {
+      writer.suppress_body();
+    }
     if normalize_request_in_place(&mut req).is_err() {
       return writer.send(Response::bad_request("Bad Request"));
     }
@@ -515,30 +571,39 @@ impl<S> Router<S> {
       self.middlewares.iter().any(|e| e.prefix.as_ref().is_none_or(|p| p.matches(path)))
     };
     if has_matching_mw {
-      let body = match req.body.read_to_end(self.max_request_body_bytes) {
-        Ok(b) => b,
-        Err(err) => return writer.send(err.to_response()),
-      };
-      let req_trailers = req.body.trailers().ok().flatten();
-      let req = req.map_body(|_| body);
       let is_head = Cell::new(req.method == Method::Head);
-      let deferred_streaming = RefCell::new(None);
-      let normalized_path = String::from(req.path());
-      let mut resp = self.run_middleware(0, req, &normalized_path, &is_head, Some(&deferred_streaming));
+      let mut detached_body = None;
+      let req = req.map_body(|b| {
+        detached_body = Some(b);
+        Vec::new()
+      });
+      let ctx = StreamingContext::new(detached_body.expect("request body detached"));
+      let mut resp = self.run_middleware(0, req, &is_head, Some(&ctx));
       if is_head.get() {
         writer.suppress_body();
       }
-      if let Some(streaming_req) = deferred_streaming.into_inner()
+      let sentinel_token = match resp.header_value(DEFERRED_STREAMING_SENTINEL) {
+        Some(v) => {
+          let parsed = v.parse::<u64>().ok();
+          resp.headers.remove(DEFERRED_STREAMING_SENTINEL);
+          parsed
+        }
+        None => None,
+      };
+      if let Some(token) = sentinel_token
         && resp.status == 200
         && resp.body.is_empty()
+        && let Some(deferred) = ctx.deferred.borrow_mut().take()
+        && deferred.token == token
       {
-        let sreq = streaming_req.map_body(|b| IncomingBodyStream::from_buffered_request(b, req_trailers));
-        if let RouteMatch::Hit(handler, params) = self.match_route(sreq.path(), &sreq.method)
-          && let HandlerKind::Streaming(h) = &handler.handler
-        {
-          writer.append_headers(resp.headers);
-          return h(sreq, params, &self.state, writer);
-        }
+        let sreq = if deferred.req.body.is_empty() {
+          let body = ctx.streaming_body.borrow_mut().take().unwrap_or_else(|| IncomingBodyStream::from_buffered_request(Vec::new(), None));
+          deferred.req.map_body(|_| body)
+        } else {
+          deferred.req.map_body(|b| IncomingBodyStream::from_buffered_request(b, None))
+        };
+        writer.append_headers(resp.headers);
+        return (deferred.handler)(sreq, deferred.params, &self.state, writer);
       }
       if is_head.get() {
         resp.body.clear();
