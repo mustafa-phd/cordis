@@ -131,12 +131,24 @@ fn push_sanitized_line(out: &mut String, prefix: &str, value: &str, strip_nul: b
   out.push('\n');
 }
 
-fn push_multiline(out: &mut String, prefix: &str, value: &str) {
-  for line in value.split('\n') {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    out.push_str(prefix);
-    out.push_str(line);
-    out.push('\n');
+fn push_multiline(out: &mut String, prefix: &str, mut rest: &str) {
+  loop {
+    match rest.find(['\r', '\n']) {
+      Some(idx) => {
+        out.push_str(prefix);
+        out.push_str(&rest[..idx]);
+        out.push('\n');
+        let bytes = rest.as_bytes();
+        let next = if bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') { idx + 2 } else { idx + 1 };
+        rest = &rest[next..];
+      }
+      None => {
+        out.push_str(prefix);
+        out.push_str(rest);
+        out.push('\n');
+        return;
+      }
+    }
   }
 }
 

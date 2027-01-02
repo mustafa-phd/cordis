@@ -58,7 +58,6 @@ pub(crate) fn with_fmt_str<R>(args: core::fmt::Arguments<'_>, f: impl FnOnce(&st
     None => f(&alloc::fmt::format(args)),
   }
 }
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http", feature = "wasi-cloud")))]
 pub(crate) fn take_memory_chunk(data: &mut Vec<u8>, offset: &mut usize, max_bytes: usize) -> Option<Vec<u8>> {
   if *offset >= data.len() {
     return None;
