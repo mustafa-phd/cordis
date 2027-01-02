@@ -1742,3 +1742,138 @@ async fn fiber_error_report_context_forwarding_and_no_override_hook() {
   assert_eq!(svc.caller_override_calls.load(Ordering::SeqCst), 0);
   child_fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn internal_lifecycle_events_are_isolated_from_siblings_and_derived_roots_and_unspoofable() {
+  use cordis_core::{InternalFiberEvent, InternalReplaceEvent, InternalServiceEvent, InternalServicePayload, InternalStatusEvent, RealmId};
+
+  #[derive(Debug)]
+  struct VictimSvc;
+  cordis_core::impl_service!(VictimSvc => "victim_svc");
+
+  #[derive(Debug)]
+  struct SubtreeSvc;
+  cordis_core::impl_service!(SubtreeSvc => "subtree_svc");
+
+  cordis_core::event_key!(SpoofFiber => "internal/fiber", String);
+  cordis_core::event_key!(CustomInternal => "internal/evil", u32);
+
+  let root = RootHandle::new();
+  let root_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let derived_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let sibling_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let parent_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  let attach_watchers = |ctx: &Context, log: &Arc<Mutex<Vec<String>>>| {
+    let l1 = Arc::clone(log);
+    ctx
+      .on_default::<InternalFiberEvent, _>(move |p| {
+        l1.lock().unwrap().push(format!("fiber:{}:{}", p.fiber.name(), p.disposed));
+        Ok(())
+      })
+      .unwrap();
+    let l2 = Arc::clone(log);
+    ctx
+      .on_default::<InternalReplaceEvent, _>(move |p| {
+        l2.lock().unwrap().push(format!("replace:{}", p.fiber.name()));
+        Ok(())
+      })
+      .unwrap();
+    let l3 = Arc::clone(log);
+    ctx
+      .on_default::<InternalStatusEvent, _>(move |p| {
+        l3.lock().unwrap().push(format!("status:{}", p.fiber.name()));
+        Ok(())
+      })
+      .unwrap();
+    let l4 = Arc::clone(log);
+    ctx
+      .on_default::<InternalServiceEvent, _>(move |p| {
+        l4.lock().unwrap().push(format!("service:{}", p.name));
+        Ok(())
+      })
+      .unwrap();
+  };
+
+  attach_watchers(root.context(), &root_seen);
+  let derived = root.isolate::<VictimSvc>(None);
+  attach_watchers(&derived, &derived_seen);
+
+  // Sibling plugin A tries to snoop on sibling B and spoof internal events.
+  let sib_log = Arc::clone(&sibling_seen);
+  let sibling_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        attach_watchers(&ctx, &sib_log);
+        // Spoofing attempts by a non-root plugin must all fail.
+        assert!(ctx.on_default::<SpoofFiber, _>(|_| Ok(())).is_err());
+        assert!(ctx.on_default::<CustomInternal, _>(|_| Ok(())).is_err());
+        assert!(ctx.on_pattern("internal/*", |_| Ok(()), EventOptions::default()).is_err());
+        assert!(ctx.emit::<CustomInternal>(&1).is_err());
+        assert!(ctx.emit::<InternalServiceEvent>(&InternalServicePayload { name: "x".into(), realm: RealmId::SHARED, ready: true }).is_err());
+        Ok(EffectOutput::None)
+      })
+      .with_name("sibling-a"),
+    )
+    .unwrap();
+  assert_eq!(sibling_a.settle().await, FiberSnapshot::Active);
+
+  // Sibling plugin B provides a service, gets replaced, and gets disposed.
+  let sibling_b = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(VictimSvc))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("sibling-b"),
+    )
+    .unwrap();
+  assert_eq!(sibling_b.settle().await, FiberSnapshot::Active);
+
+  // Parent plugin P watches its own subtree (p-child).
+  let p_log = Arc::clone(&parent_seen);
+  let parent_p = root
+    .use_component(
+      Component::new(move |ctx| {
+        attach_watchers(&ctx, &p_log);
+        let _child = ctx.use_component(
+          Component::new(|cctx| {
+            cctx.provide(Arc::new(SubtreeSvc))?;
+            Ok(EffectOutput::None)
+          })
+          .with_name("p-child"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("parent-p"),
+    )
+    .unwrap();
+  assert_eq!(parent_p.settle().await, FiberSnapshot::Active);
+
+  sibling_b.dispose().await.unwrap();
+  parent_p.dispose().await.unwrap();
+  sibling_a.dispose().await.unwrap();
+
+  // Root sees everything (sibling-b and p-child).
+  let r = root_seen.lock().unwrap();
+  assert!(r.iter().any(|e| e == "fiber:sibling-b:false"));
+  assert!(r.iter().any(|e| e == "fiber:sibling-b:true"));
+  assert!(r.iter().any(|e| e == "service:victim_svc"));
+  assert!(r.iter().any(|e| e == "fiber:p-child:false"));
+
+  // Derived-root context must NOT receive any internal lifecycle events.
+  assert!(derived_seen.lock().unwrap().is_empty(), "derived root leaked internal events: {:?}", *derived_seen.lock().unwrap());
+
+  // Sibling A must NOT receive any internal events for sibling-b, parent-p, or p-child.
+  let s = sibling_seen.lock().unwrap();
+  assert!(
+    !s.iter().any(|e| e.contains("sibling-b") || e.contains("parent-p") || e.contains("p-child") || e.contains("victim_svc") || e.contains("subtree_svc")),
+    "sibling-a leaked foreign internal events: {s:?}"
+  );
+
+  // Parent P receives its own subtree's events (p-child / subtree_svc), but NEVER sibling-b or victim_svc.
+  let p = parent_seen.lock().unwrap();
+  assert!(p.iter().any(|e| e == "fiber:p-child:false"), "parent should observe child fiber: {p:?}");
+  assert!(p.iter().any(|e| e == "service:subtree_svc"), "parent should observe child service: {p:?}");
+  assert!(!p.iter().any(|e| e.contains("sibling-b") || e.contains("victim_svc")), "parent leaked sibling events: {p:?}");
+}

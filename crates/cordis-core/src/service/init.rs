@@ -4,7 +4,7 @@ use crate::{
   fiber::{Disposable, Fiber, WeakFiber},
   reflect::RealmId,
   utils::{
-    AnyArc, CoreError, DropGuard, FastMap, FastSet, SingleOrMap, catch_async_res,
+    AnyArc, Chain, CoreError, DropGuard, FastMap, FastSet, Key, SingleOrMap, catch_async_res,
     lock::{lock, read, write},
   },
 };
@@ -14,7 +14,7 @@ use std::{
   future::Future,
   sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
   },
   thread::ThreadId,
 };
@@ -281,10 +281,20 @@ impl<F: ?Sized> FactorySlot<F> {
     Self { factory, binding_id, name, provider_ctx, scope_tag: Some(tag) }
   }
   fn scope_store(&self, ctx: &Context) -> Result<Arc<ScopeStore>, CoreError> {
+    let Some(current) = ctx.scoped_store_arc() else {
+      return Err(if let Some(tag) = &self.scope_tag {
+        CoreError::InactiveContext(format!("{} (requires enclosing scope tagged \"{}\")", self.name, tag))
+      } else {
+        CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name))
+      });
+    };
+    if !current.is_open() {
+      return Err(CoreError::Disposed);
+    }
     if let Some(tag) = &self.scope_tag {
-      ctx.scoped_store_arc().and_then(|s| s.find_tagged(tag)).ok_or_else(|| CoreError::InactiveContext(format!("{} (requires enclosing scope tagged \"{}\")", self.name, tag)))
+      current.find_tagged(tag)?.ok_or_else(|| CoreError::InactiveContext(format!("{} (requires enclosing scope tagged \"{}\")", self.name, tag)))
     } else {
-      ctx.scoped_store_arc().cloned().ok_or_else(|| CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name)))
+      Ok(Arc::clone(current))
     }
   }
 }
@@ -330,7 +340,12 @@ thread_local! {
 }
 
 impl FactorySlot<LazyFactoryFn> {
-  pub(super) fn create(&self) -> Result<AnyArc, CoreError> {
+  pub(super) fn create(&self, ctx: &Context) -> Result<AnyArc, CoreError> {
+    let scoped_ctx = match ctx.scoped_store_arc() {
+      Some(store) => Some(store.prepare_scoped_exec(ctx, &self.provider_ctx)?),
+      None => None,
+    };
+    let exec_ctx = scoped_ctx.as_ref().unwrap_or(&self.provider_ctx);
     let pushed = TRANSIENT_STACK.try_with(|stack| {
       let mut s = stack.borrow_mut();
       if let Some(pos) = s.iter().position(|(id, _)| *id == self.binding_id) {
@@ -350,7 +365,7 @@ impl FactorySlot<LazyFactoryFn> {
         stack.borrow_mut().pop();
       });
     }));
-    crate::utils::catch_sync(&self.name, || (self.factory)(&self.provider_ctx))
+    crate::utils::catch_sync(&self.name, || (self.factory)(exec_ctx))
   }
   pub(super) fn get_or_init_scoped(&self, ctx: &Context, coord: &InitCoordinator) -> Result<AnyArc, CoreError> {
     self.scope_store(ctx)?.get_or_init(ctx, self, coord)
@@ -358,10 +373,14 @@ impl FactorySlot<LazyFactoryFn> {
 }
 
 impl FactorySlot<AsyncFactoryFn> {
-  pub(super) async fn create_async(&self) -> Result<AnyArc, CoreError> {
+  pub(super) async fn create_async(&self, ctx: &Context) -> Result<AnyArc, CoreError> {
+    let exec_ctx = match ctx.scoped_store_arc() {
+      Some(store) => store.prepare_scoped_exec(ctx, &self.provider_ctx)?,
+      None => self.provider_ctx.clone(),
+    };
     let caller_chain = ASYNC_RESOLVE_CHAIN.try_with(Clone::clone).unwrap_or_default();
     let chain = next_async_chain_from(&caller_chain, (0, self.binding_id), &self.name, self.provider_ctx.fiber())?;
-    ASYNC_RESOLVE_CHAIN.scope(chain, catch_async_res(&self.name, || (self.factory)(self.provider_ctx.clone()))).await
+    ASYNC_RESOLVE_CHAIN.scope(chain, catch_async_res(&self.name, || (self.factory)(exec_ctx))).await
   }
   pub(super) async fn get_or_init_scoped_async(&self, ctx: &Context, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
     self.scope_store(ctx)?.get_or_init_async(ctx, self, coord).await
@@ -369,9 +388,10 @@ impl FactorySlot<AsyncFactoryFn> {
 }
 
 #[derive(Default)]
-struct ScopeDisposables {
+struct ScopeLifecycle {
   items: Vec<Disposable>,
   pending_err: Option<CoreError>,
+  children: Chain<std::sync::Weak<ScopeStore>>,
 }
 
 type SeededEntry = (AnyArc, Option<ValueCheckFn>);
@@ -381,8 +401,7 @@ type SeededMap = FastMap<Arc<str>, FastMap<RealmId, Option<SeededEntry>>>;
 struct ScopeStoreInner {
   instances: RwLock<FastMap<u64, AnyArc>>,
   seeded: RwLock<SeededMap>,
-  disposables: Mutex<ScopeDisposables>,
-  children: Mutex<Vec<std::sync::Weak<ScopeStore>>>,
+  lifecycle: Mutex<ScopeLifecycle>,
   owner_hook: Mutex<Option<Disposable>>,
   checking_done: Notify,
 }
@@ -407,51 +426,82 @@ impl ParentScope {
 pub(crate) struct ScopeStore {
   disposed: AtomicU8,
   has_seeds: AtomicBool,
+  tree_has_seeds: Arc<AtomicBool>,
+  parent_child_key: AtomicU64,
   owner_fiber: WeakFiber,
   parent: Option<ParentScope>,
   tag: Option<Arc<str>>,
   has_tagged_ancestor: bool,
   state: OnceLock<Box<ScopeStoreInner>>,
 }
+impl Drop for ScopeStore {
+  fn drop(&mut self) {
+    let raw = self.parent_child_key.swap(u64::MAX, Ordering::AcqRel);
+    if let Ok(key) = Key::try_from(raw)
+      && let Some(parent) = self.parent.as_ref().and_then(ParentScope::upgrade)
+    {
+      parent.remove_child_key(key);
+    }
+  }
+}
 impl ScopeStore {
   pub(crate) fn new_child(owner_fiber: WeakFiber, parent: Option<Arc<ScopeStore>>, tag: Option<Arc<str>>) -> Arc<Self> {
     let initial = if parent.as_deref().is_some_and(|p| !p.is_open()) { SCOPE_DISPOSED } else { SCOPE_OPEN };
     let has_tagged_ancestor = parent.as_deref().is_some_and(|p| p.tag.is_some() || p.has_tagged_ancestor);
+    let tree_has_seeds = parent.as_deref().map_or_else(|| Arc::new(AtomicBool::new(false)), |p| Arc::clone(&p.tree_has_seeds));
     let parent_link = parent.as_ref().map(|p| if has_tagged_ancestor { ParentScope::Strong(Arc::clone(p)) } else { ParentScope::Weak(Arc::downgrade(p)) });
-    let child = Arc::new(Self { disposed: AtomicU8::new(initial), has_seeds: AtomicBool::new(false), owner_fiber, parent: parent_link, tag, has_tagged_ancestor, state: OnceLock::new() });
+    let child = Arc::new(Self {
+      disposed: AtomicU8::new(initial),
+      has_seeds: AtomicBool::new(false),
+      tree_has_seeds,
+      parent_child_key: AtomicU64::new(u64::MAX),
+      owner_fiber,
+      parent: parent_link,
+      tag,
+      has_tagged_ancestor,
+      state: OnceLock::new(),
+    });
     if initial == SCOPE_OPEN
       && let Some(p) = parent
     {
       let p_inner = p.inner();
-      let mut kids = lock(&p_inner.children);
+      let mut lc = lock(&p_inner.lifecycle);
       if !p.is_open() {
         child.disposed.store(SCOPE_DISPOSED, Ordering::SeqCst);
       } else {
-        if kids.len() >= 16 {
-          kids.retain(|w| w.strong_count() > 0);
-        }
-        kids.push(Arc::downgrade(&child));
+        let key = lc.children.push_back(Arc::downgrade(&child));
+        child.parent_child_key.store(u64::from(key), Ordering::Release);
       }
     }
     child
+  }
+  fn remove_child_key(&self, key: Key) {
+    let removed = self.state.get().and_then(|inner| lock(&inner.lifecycle).children.remove(key));
+    drop(removed);
   }
   #[inline]
   pub(crate) fn tag(&self) -> Option<&str> {
     self.tag.as_deref()
   }
   #[inline]
-  fn find_tagged(self: &Arc<Self>, tag: &str) -> Option<Arc<Self>> {
+  fn find_tagged(self: &Arc<Self>, tag: &str) -> Result<Option<Arc<Self>>, CoreError> {
+    if !self.is_open() {
+      return Err(CoreError::Disposed);
+    }
     if self.tag.as_deref() == Some(tag) {
-      return Some(Arc::clone(self));
+      return Ok(Some(Arc::clone(self)));
     }
     let mut cur = self.parent.as_ref().and_then(ParentScope::upgrade);
     while let Some(s) = cur {
+      if !s.is_open() {
+        return Err(CoreError::Disposed);
+      }
       if s.tag.as_deref() == Some(tag) {
-        return Some(s);
+        return Ok(Some(s));
       }
       cur = s.parent.as_ref().and_then(ParentScope::upgrade);
     }
-    None
+    Ok(None)
   }
   #[inline]
   fn inner(&self) -> &ScopeStoreInner {
@@ -459,7 +509,7 @@ impl ScopeStore {
   }
   #[inline(always)]
   pub(crate) fn has_seeds(&self) -> bool {
-    self.has_seeds.load(Ordering::Acquire) || self.parent.as_ref().and_then(ParentScope::upgrade).is_some_and(|p| p.has_seeds())
+    self.tree_has_seeds.load(Ordering::Acquire)
   }
   pub(crate) fn seed(&self, name: Arc<str>, realm: RealmId, value: AnyArc, check: Option<ValueCheckFn>, owner: &str) -> Result<(), CoreError> {
     if !self.is_open() {
@@ -476,14 +526,18 @@ impl ScopeStore {
     }
     bucket.insert(realm, Some((value, check)));
     self.has_seeds.store(true, Ordering::Release);
+    self.tree_has_seeds.store(true, Ordering::Release);
     Ok(())
   }
   #[inline]
   pub(crate) fn get_seeded(&self, name: &str, realm: RealmId) -> Result<Option<(AnyArc, Option<ValueCheckFn>)>, CoreError> {
-    if let Some(inner) = self.state.get() {
+    let open = self.is_open();
+    if self.has_seeds.load(Ordering::Acquire)
+      && let Some(inner) = self.state.get()
+    {
       let guard = read(&inner.seeded);
       if let Some(entry) = guard.get(name).and_then(|m| m.get(&realm)) {
-        if !self.is_open() {
+        if !open || !self.is_open() {
           return Err(CoreError::Disposed);
         }
         return match entry {
@@ -493,7 +547,13 @@ impl ScopeStore {
       }
     }
     if let Some(parent) = self.parent.as_ref().and_then(ParentScope::upgrade) {
-      return parent.get_seeded(name, realm);
+      let res = parent.get_seeded(name, realm)?;
+      if res.is_some() {
+        if !open || !self.is_open() {
+          return Err(CoreError::Disposed);
+        }
+        return Ok(res);
+      }
     }
     Ok(None)
   }
@@ -518,9 +578,16 @@ impl ScopeStore {
       SCOPE_CHECKING => return false,
       _ => {}
     }
-    self.state.get().is_none_or(|inner| {
-      lock(&inner.children).iter().filter_map(std::sync::Weak::upgrade).all(|c| c.is_sync_disposable()) && lock(&inner.disposables).items.iter().all(Disposable::is_sync_disposable)
-    })
+    let Some(inner) = self.state.get() else {
+      return true;
+    };
+    let (children, items) = {
+      let lc = lock(&inner.lifecycle);
+      let children: Vec<Arc<ScopeStore>> = lc.children.iter().filter_map(|(_, w)| w.upgrade()).collect();
+      let items = lc.items.clone();
+      (children, items)
+    };
+    children.iter().all(|c| c.is_sync_disposable()) && items.iter().all(Disposable::is_sync_disposable)
   }
   #[inline]
   pub(crate) fn attach_disposable(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
@@ -530,17 +597,17 @@ impl ScopeStore {
     let inner = self.inner();
     let disp_id = disp.id();
     {
-      let mut state = lock(&inner.disposables);
+      let mut lc = lock(&inner.lifecycle);
       if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
         return Err(CoreError::Disposed);
       }
-      state.items.push(disp);
+      lc.items.push(disp);
     }
     if attach_owner && lock(&inner.owner_hook).is_none() && !self.is_disposed() {
       let Some(hook) = self.owner_fiber.upgrade().and_then(|owner| owner.attach_scope_store(Arc::clone(self)).ok()) else {
-        let mut state = lock(&inner.disposables);
-        if let Some(pos) = state.items.iter().rposition(|d| d.id() == disp_id) {
-          state.items.remove(pos);
+        let mut lc = lock(&inner.lifecycle);
+        if let Some(pos) = lc.items.iter().rposition(|d| d.id() == disp_id) {
+          lc.items.remove(pos);
         }
         return Err(CoreError::Disposed);
       };
@@ -559,9 +626,25 @@ impl ScopeStore {
       hook.detach_from_owner();
     }
   }
-  fn drain_disposables(inner: &ScopeStoreInner) -> (Vec<Disposable>, Option<CoreError>) {
-    let mut state = lock(&inner.disposables);
-    (std::mem::take(&mut state.items), state.pending_err.take())
+  fn drain_lifecycle(inner: &ScopeStoreInner) -> (Vec<Arc<ScopeStore>>, Vec<Disposable>, Option<CoreError>) {
+    let mut lc = lock(&inner.lifecycle);
+    let children: Vec<Arc<ScopeStore>> = std::mem::take(&mut lc.children).iter().filter_map(|(_, w)| w.upgrade()).collect();
+    (children, std::mem::take(&mut lc.items), lc.pending_err.take())
+  }
+  fn restore_lifecycle(&self, inner: &ScopeStoreInner, children: Vec<Arc<ScopeStore>>, mut items: Vec<Disposable>, first_err: Option<CoreError>) {
+    {
+      let mut lc = lock(&inner.lifecycle);
+      for child in children {
+        let key = lc.children.push_back(Arc::downgrade(&child));
+        child.parent_child_key.store(u64::from(key), Ordering::Release);
+      }
+      items.append(&mut lc.items);
+      lc.items = items;
+      if let Some(err) = first_err {
+        lc.pending_err.get_or_insert(err);
+      }
+    }
+    self.finish_checking(SCOPE_OPEN);
   }
   fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>, mut first_err: Option<CoreError>) -> Result<(), CoreError> {
     let mut pending = Vec::new();
@@ -574,15 +657,7 @@ impl ScopeStore {
     }
     if !pending.is_empty() {
       pending.reverse();
-      {
-        let mut state = lock(&inner.disposables);
-        pending.append(&mut state.items);
-        state.items = pending;
-        if let Some(err) = first_err {
-          state.pending_err.get_or_insert(err);
-        }
-      }
-      self.finish_checking(SCOPE_OPEN);
+      self.restore_lifecycle(inner, Vec::new(), pending, first_err);
       return Err(CoreError::AsyncDisposalRequired);
     }
     write(&inner.instances).clear();
@@ -601,61 +676,25 @@ impl ScopeStore {
   }
   #[inline]
   pub(crate) fn dispose_sync(&self) -> Result<(), CoreError> {
-    match self.disposed.load(Ordering::Acquire) {
-      SCOPE_DISPOSED => return Ok(()),
-      SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
-      _ => {}
+    if !self.try_claim_checking()? {
+      return Ok(());
     }
-    let (inner, claimed) = match self.state.get() {
-      Some(inner) => (inner, false),
-      None => {
-        if !self.try_claim_checking()? {
-          return Ok(());
-        }
-        let Some(inner) = self.state.get() else {
-          self.finish_checking(SCOPE_DISPOSED);
-          return Ok(());
-        };
-        (inner, true)
-      }
+    let Some(inner) = self.state.get() else {
+      self.finish_checking(SCOPE_DISPOSED);
+      return Ok(());
     };
-    let (children, drained, prior_err) = {
-      let mut state = lock(&inner.disposables);
-      if !claimed {
-        match self.disposed.load(Ordering::SeqCst) {
-          SCOPE_DISPOSED => return Ok(()),
-          SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
-          _ => {}
-        }
-      }
-      let live_kids: Vec<Arc<ScopeStore>> = lock(&inner.children).iter().filter_map(std::sync::Weak::upgrade).collect();
-      if live_kids.iter().any(|c| !c.is_sync_disposable()) || state.items.iter().any(|d| !d.is_sync_disposable()) {
-        drop(state);
-        if claimed {
-          self.finish_checking(SCOPE_OPEN);
-        }
-        return Err(CoreError::AsyncDisposalRequired);
-      }
-      if !claimed && !self.try_claim_checking()? {
-        return Ok(());
-      }
-      lock(&inner.children).clear();
-      (live_kids, std::mem::take(&mut state.items), state.pending_err.take())
-    };
+    let (mut children, drained, prior_err) = Self::drain_lifecycle(inner);
+    if children.iter().any(|c| !c.is_sync_disposable()) || drained.iter().any(|d| !d.is_sync_disposable()) {
+      self.restore_lifecycle(inner, children, drained, prior_err);
+      return Err(CoreError::AsyncDisposalRequired);
+    }
     let mut first_err = prior_err;
-    for child in children.into_iter().rev() {
+    while let Some(child) = children.pop() {
       match child.dispose_sync() {
         Ok(()) => {}
         Err(CoreError::AsyncDisposalRequired) => {
-          {
-            let mut state = lock(&inner.disposables);
-            drained.into_iter().for_each(|d| state.items.push(d));
-            if let Some(err) = first_err {
-              state.pending_err.get_or_insert(err);
-            }
-          }
-          lock(&inner.children).push(Arc::downgrade(&child));
-          self.finish_checking(SCOPE_OPEN);
+          children.push(child);
+          self.restore_lifecycle(inner, children, drained, first_err);
           return Err(CoreError::AsyncDisposalRequired);
         }
         Err(e) => first_err = first_err.or(Some(e)),
@@ -682,8 +721,7 @@ impl ScopeStore {
       let Some(inner) = self.state.get() else {
         return Ok(());
       };
-      let children: Vec<Arc<ScopeStore>> = std::mem::take(&mut *lock(&inner.children)).into_iter().filter_map(|w| w.upgrade()).collect();
-      let (drained, mut first_err) = Self::drain_disposables(inner);
+      let (children, drained, mut first_err) = Self::drain_lifecycle(inner);
       Self::detach_owner_hook(inner);
       for child in children.into_iter().rev() {
         if let Err(e) = child.dispose().await {

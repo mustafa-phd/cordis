@@ -1,6 +1,6 @@
 use super::{
   bus::{EventBus, OnceGuard},
-  store::{HookEntry, HookSnap, mismatch_err},
+  store::{HookEntry, HookSnap, mismatch_err, payload_needs_auth},
   trace::{TraceAcc, TraceOutput},
   types::*,
 };
@@ -139,7 +139,7 @@ impl<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFutur
       {
         continue;
       }
-      if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !self.snap.entries[cur].allows_payload(self.payload.as_ref()) {
+      if payload_needs_auth::<P>() && !self.snap.entries[cur].allows_payload(self.payload.as_ref()) {
         continue;
       }
       if !self.snap.entries[cur].is_alive() {
@@ -257,6 +257,9 @@ impl Context {
             let Some((payload, inner)) = slot.take() else {
               return std::task::Poll::Ready(Err(CoreError::custom(format!("{} cascade polled after completion", E::NAME))));
             };
+            if let Err(err) = self.check_can_emit::<E>() {
+              return std::task::Poll::Ready(Err(err));
+            }
             let bus = &self.inner.root.events;
             let nh = const { hash_str_const(E::NAME) };
             let shard_idx = const { EventBus::shard_idx(hash_str_const(E::NAME)) };
@@ -272,7 +275,7 @@ impl Context {
               let (payload, inner) = input.take().ok_or(())?;
               let all_unscoped = snap.all_unscoped();
               let snap_ep = snap.dispose_epoch();
-              let first_idx = if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+              let first_idx = if !payload_needs_auth::<E::Payload>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
                 Some(0)
               } else {
                 let target_scope: &[u64] = &scope.0;

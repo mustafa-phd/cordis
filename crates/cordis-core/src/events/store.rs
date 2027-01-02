@@ -19,6 +19,15 @@ use std::{
 };
 
 pub(super) type DirtyKeys<K> = SingleOrMap<K, ()>;
+#[inline(always)]
+pub(super) fn payload_needs_auth<P: 'static>() -> bool {
+  let tid = TypeId::of::<P>();
+  tid == TypeId::of::<FiberErrorReport>() || tid == TypeId::of::<InternalFiberPayload>() || tid == TypeId::of::<InternalReplacePayload>() || tid == TypeId::of::<InternalStatusPayload>()
+}
+pub(super) const fn is_internal_event_name(name: &str) -> bool {
+  let b = name.as_bytes();
+  b.len() >= 9 && b[0] == b'i' && b[1] == b'n' && b[2] == b't' && b[3] == b'e' && b[4] == b'r' && b[5] == b'n' && b[6] == b'a' && b[7] == b'l' && b[8] == b'/'
+}
 #[inline]
 pub(super) fn clear_keep_cap<K>(keys: &mut DirtyKeys<K>) {
   if let SingleOrMap::Map(m) = keys { m.clear() } else { *keys = SingleOrMap::Empty }
@@ -111,9 +120,23 @@ impl HookEntry {
   );
   #[inline(always)]
   pub(super) fn allows_payload<P: 'static>(&self, payload: &P) -> bool {
-    TypeId::of::<P>() != TypeId::of::<FiberErrorReport>()
-      || self.is_root
-      || (payload as &dyn Any).downcast_ref::<FiberErrorReport>().is_none_or(|rep| self.fiber_path.as_ref().is_some_and(|p| p.is_ancestor_of(rep.fiber_path())))
+    !payload_needs_auth::<P>() || self.is_root || self.allows_auth_payload(payload)
+  }
+  #[cold]
+  #[inline(never)]
+  fn allows_auth_payload(&self, payload: &dyn Any) -> bool {
+    let target_path = if let Some(rep) = payload.downcast_ref::<FiberErrorReport>() {
+      rep.fiber_path()
+    } else if let Some(p) = payload.downcast_ref::<InternalFiberPayload>() {
+      p.fiber.ancestor_ids()
+    } else if let Some(p) = payload.downcast_ref::<InternalReplacePayload>() {
+      p.fiber.ancestor_ids()
+    } else if let Some(p) = payload.downcast_ref::<InternalStatusPayload>() {
+      p.fiber.ancestor_ids()
+    } else {
+      return true;
+    };
+    self.fiber_path.as_ref().is_some_and(|p| p.is_ancestor_of(target_path))
   }
   #[inline(always)]
   pub(super) fn check_eligible_for<P: 'static>(&self, scope: &Scope, payload: &P) -> Result<(), SkipReason> {
