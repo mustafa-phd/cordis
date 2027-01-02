@@ -1153,299 +1153,9 @@ fn bench_attestation_perf() {
   });
 }
 
-fn sample_slsa_vsa_statement(artifact_bytes: &[u8]) -> InTotoStatement<cordis_integrity::SlsaVerificationSummaryV1> {
-  use cordis_integrity::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaVerifier};
-
-  let mut subject = ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact_bytes));
-  subject.media_type = Some("application/wasm".to_owned());
-
-  let vsa = SlsaVerificationSummaryV1 {
-    verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/admission/v1".to_owned(), version: BTreeMap::from([("cordis-verifier".to_owned(), "1.2.0".to_owned())]) },
-    time_verified: Some("2026-06-01T12:00:00Z".to_owned()),
-    resource_uri: Some("pkg:oci/cordis-plugin@1.0.0".to_owned()),
-    policy: Some(ResourceDescriptor {
-      name: Some("prod-admission-policy.json".to_owned()),
-      uri: Some("https://cordis.dev/policies/prod/v1".to_owned()),
-      digest: BTreeMap::from([("blake3".to_owned(), blake3_hash(b"prod-policy-v1").to_hex())]),
-      ..ResourceDescriptor::default()
-    }),
-    input_attestations: vec![ResourceDescriptor {
-      name: Some("provenance.intoto.jsonl".to_owned()),
-      uri: Some("https://cordis.dev/attestations/prov-001".to_owned()),
-      digest: BTreeMap::from([("blake3".to_owned(), blake3_hash(b"prov-001-bytes").to_hex()), ("sha256".to_owned(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned())]),
-      ..ResourceDescriptor::default()
-    }],
-    verification_result: SlsaVerificationResult::Passed,
-    verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned(), "SLSA_SOURCE_LEVEL_2".to_owned()],
-    dependency_levels: BTreeMap::from([("SLSA_BUILD_LEVEL_2".to_owned(), 4)]),
-    slsa_version: Some("1.0".to_owned()),
-  };
-
-  InTotoStatement::slsa_vsa_v1(vec![subject], vsa)
-}
-
-#[test]
-fn slsa_vsa_v1_sign_verify_policy_freshness_and_ledger_anchoring() {
-  use cordis_integrity::{SLSA_VSA_V1_PREDICATE_TYPE, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, verify_slsa_vsa_v1_at};
-
-  let signer = kp(110);
-  let artifact = b"\x00asm\x01\x00\x00\x00cordis-vsa-verified-plugin";
-  let stmt = sample_slsa_vsa_statement(artifact);
-  assert_eq!(stmt.statement_type, IN_TOTO_STATEMENT_V1_TYPE);
-  assert_eq!(stmt.predicate_type, SLSA_VSA_V1_PREDICATE_TYPE);
-
-  // 2026-06-01T12:00:00Z = 1780315200 Unix seconds.
-  let verified_ts: u64 = 1_780_315_200;
-  let now_secs: u64 = verified_ts + 300; // 5 minutes later
-
-  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
-  let wire = env.to_json().unwrap();
-  let parsed_env = DsseEnvelope::from_json(&wire).unwrap();
-
-  let mut store = TrustStore::new();
-  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
-
-  let policy_blake3 = blake3_hash(b"prod-policy-v1").to_hex();
-  let prov_blake3 = blake3_hash(b"prov-001-bytes").to_hex();
-  let prov_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-  let policy = SlsaVsaPolicy::new()
-    .allow_verifier("https://cordis.dev/verifiers/admission/v1")
-    .require_verified_level("SLSA_BUILD_LEVEL_3")
-    .require_verified_level("SLSA_SOURCE_LEVEL_2")
-    .require_verifier_version("cordis-verifier", "1.2.0")
-    .require_resource_uri("pkg:oci/cordis-plugin@1.0.0")
-    .require_policy_uri("https://cordis.dev/policies/prod/v1")
-    .require_policy_digest("blake3", &policy_blake3)
-    .require_input_attestation_digest("https://cordis.dev/attestations/prov-001", "blake3", &prov_blake3)
-    .require_input_attestation_digest("https://cordis.dev/attestations/prov-001", "sha256", prov_sha256)
-    .require_min_time_verified(verified_ts - 60)
-    .with_max_age_secs(600)
-    .require_slsa_version("1.0");
-
-  let (kid, verified_stmt) = verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
-  assert_eq!(kid, signer.public_key().key_id());
-  assert_eq!(verified_stmt, stmt);
-
-  // Tampered artifact fails with DigestMismatch.
-  assert!(matches!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), b"tampered-plugin", &policy), Err(IntegrityError::DigestMismatch { .. })));
-
-  // Wrong predicateType rejected by decode_typed_statement.
-  let mut wrong_pred = stmt.clone();
-  wrong_pred.predicate_type = SLSA_PROVENANCE_V1_PREDICATE_TYPE.to_owned();
-  let wrong_pred_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &wrong_pred).unwrap();
-  assert!(matches!(wrong_pred_env.decode_typed_statement::<SlsaVerificationSummaryV1>(), Err(IntegrityError::Serialization(_))));
-
-  // FAILED verificationResult is ALWAYS rejected even with wildcard verifier and level.
-  let mut failed_stmt = stmt.clone();
-  failed_stmt.predicate.verification_result = SlsaVerificationResult::Failed;
-  let failed_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &failed_stmt).unwrap();
-  let permissive_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level();
-  assert!(matches!(verify_slsa_vsa_v1_at(&failed_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &permissive_policy), Err(IntegrityError::PolicyViolation(_))));
-
-  // Freshness checks: stale VSA (past max_age_secs), bounded future skew tolerance, excessive future-dated VSA, and pre-min_time_verified VSA.
-  assert!(matches!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts + 601, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
-  // 1-second and max default skew are tolerated; exceeding DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS fails closed.
-  verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - 1, None, artifact, &policy).unwrap();
-  verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, None, artifact, &policy).unwrap();
-  assert!(matches!(
-    verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1, None, artifact, &policy),
-    Err(IntegrityError::PolicyViolation(_))
-  ));
-  let min_ts_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(verified_ts + 1);
-  assert!(matches!(min_ts_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
-  // Minimum-time-only policy also bounds future timestamps when verify_at is given an explicit clock.
-  let min_only_vsa_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(verified_ts - 60);
-  min_only_vsa_policy.verify_at(&stmt.predicate, verified_ts - 1).unwrap();
-  assert!(matches!(min_only_vsa_policy.verify_at(&stmt.predicate, verified_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
-  // Policy with max_age_secs fails closed when verify() is called without an explicit timestamp.
-  assert!(matches!(policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
-  // Timezone offset (+02:00) converts identically to UTC for freshness checks.
-  let mut tz_vsa = stmt.predicate.clone();
-  tz_vsa.time_verified = Some("2026-06-01T14:00:00+02:00".to_owned());
-  policy.verify_at(&tz_vsa, now_secs).unwrap();
-
-  // Valid 23:59:60 UTC leap seconds (both Z and offset-adjusted across UTC date boundary) clamp to
-  // 2024-02-29T23:59:59Z (1_709_251_199) without rolling forward into 2024-03-01T00:00:00Z (1_709_251_200).
-  let leap_clamped_ts: u64 = 1_709_251_199;
-  for valid_leap_ts in ["2024-02-29T23:59:60Z", "2024-03-01T05:29:60+05:30", "2024-02-29T18:59:60-05:00"] {
-    let mut leap_vsa = stmt.predicate.clone();
-    leap_vsa.time_verified = Some(valid_leap_ts.to_owned());
-
-    let boundary_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(leap_clamped_ts).with_max_age_secs(10);
-    boundary_policy.verify_at(&leap_vsa, leap_clamped_ts).unwrap();
-    boundary_policy.verify_at(&leap_vsa, leap_clamped_ts + 10).unwrap();
-    boundary_policy.verify_at(&leap_vsa, leap_clamped_ts - 1).unwrap();
-    assert!(
-      matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))),
-      "expected future-dated rejection for {valid_leap_ts}"
-    );
-    assert!(matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts + 11), Err(IntegrityError::PolicyViolation(_))), "expected max_age rejection for {valid_leap_ts}");
-
-    let rolled_min_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(leap_clamped_ts + 1);
-    assert!(matches!(rolled_min_policy.verify(&leap_vsa), Err(IntegrityError::PolicyViolation(_))), "leap second {valid_leap_ts} must not roll forward to next day");
-  }
-
-  // Non-23:59 UTC :60 timestamps are rejected in VSA timeVerified.
-  for bad_leap_ts in ["2024-02-29T23:59:60.123456789+05:30", "2026-06-01T12:00:60Z"] {
-    let mut bad_leap_vsa = stmt.predicate.clone();
-    bad_leap_vsa.time_verified = Some(bad_leap_ts.to_owned());
-    assert!(matches!(permissive_policy.verify_at(&bad_leap_vsa, now_secs), Err(IntegrityError::Serialization(_))), "expected Serialization error for timeVerified={bad_leap_ts:?}");
-  }
-
-  // Unauthorized role and revoked key rejected.
-  assert!(matches!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::CHECKPOINT, now_secs, None, artifact, &policy), Err(IntegrityError::UnauthorizedRole { .. })));
-
-  #[cfg(feature = "ledger")]
-  {
-    use cordis_integrity::{DSSE_ATTESTATION_LEDGER_KIND, IntegrityLedger, anchor_verified_slsa_vsa, verify_inclusion};
-    let mut ledger = IntegrityLedger::new();
-    let (anchored_kid, anchored_stmt, entry) = anchor_verified_slsa_vsa(&mut ledger, &parsed_env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
-    assert_eq!(anchored_kid, signer.public_key().key_id());
-    assert_eq!(anchored_stmt, stmt);
-    assert_eq!(entry.kind, DSSE_ATTESTATION_LEDGER_KIND);
-    assert_eq!(entry.payload_hash, parsed_env.digest().unwrap());
-    let (seq, entry_hash) = (entry.seq, entry.entry_hash);
-    let proof = ledger.merkle_inclusion_proof(seq).unwrap();
-    verify_inclusion(&proof, &entry_hash, &ledger.merkle_root()).unwrap();
-  }
-
-  store.revoke(signer.public_key().key_id());
-  assert_eq!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &policy), Err(IntegrityError::RevokedKey(signer.public_key().key_id())));
-}
-
-#[test]
-fn slsa_vsa_v1_policy_fail_closed_and_split_input_attestation_hardening() {
-  use cordis_integrity::SlsaVsaPolicy;
-
-  let base = sample_slsa_vsa_statement(b"vsa-policy-checks").predicate;
-  let att_uri = "https://cordis.dev/attestations/prov-001";
-  let prov_blake3 = blake3_hash(b"prov-001-bytes").to_hex();
-  let prov_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-  // Fail-closed defaults: empty allowlists reject until explicit entries or wildcards are set.
-  assert!(matches!(SlsaVsaPolicy::default().verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/admission/v1").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().require_verified_level("SLSA_BUILD_LEVEL_3").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().verify(&base).unwrap();
-
-  // Mismatches on verifier, verifiedLevels, verifier version, resourceUri, policy URI/digest, slsaVersion.
-  assert!(matches!(SlsaVsaPolicy::new().allow_verifier("https://other/v1").allow_any_verified_level().verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().require_verified_level("SLSA_BUILD_LEVEL_4").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_verifier_version("cordis-verifier", "9.9.9").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_resource_uri("pkg:oci/other@1.0.0").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_policy_uri("https://other/policy").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_policy_digest("blake3", "f".repeat(64)).verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_policy_digest("blake3", "NOT-HEX").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_slsa_version("0.2").verify(&base), Err(IntegrityError::PolicyViolation(_))));
-
-  // Missing policy descriptor when policy digest required.
-  let mut no_policy = base.clone();
-  no_policy.policy = None;
-  assert!(matches!(
-    SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_policy_digest("blake3", blake3_hash(b"prod-policy-v1").to_hex()).verify(&no_policy),
-    Err(IntegrityError::PolicyViolation(_))
-  ));
-
-  // Split-entry bypass prevention for inputAttestations: two descriptors with the same URI each holding one pinned digest MUST fail.
-  let mut split_vsa = base;
-  split_vsa.input_attestations = vec![
-    ResourceDescriptor { uri: Some(att_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), prov_blake3.clone())]), ..ResourceDescriptor::default() },
-    ResourceDescriptor { uri: Some(att_uri.to_owned()), digest: BTreeMap::from([("sha256".to_owned(), prov_sha256.to_owned())]), ..ResourceDescriptor::default() },
-  ];
-  let pinned = SlsaVsaPolicy::new()
-    .allow_any_verifier()
-    .allow_any_verified_level()
-    .require_input_attestation_digest(att_uri, "blake3", &prov_blake3)
-    .require_input_attestation_digest(att_uri, "sha256", prov_sha256);
-  assert!(matches!(pinned.verify(&split_vsa), Err(IntegrityError::PolicyViolation(_))));
-}
-
-#[test]
-fn slsa_vsa_v1_validation_bounds_json_and_postcard_roundtrip() {
-  use cordis_integrity::{
-    DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, InTotoPredicate, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES, MAX_SLSA_VSA_VERIFIED_LEVELS,
-    MAX_SLSA_VSA_VERSION_BYTES, SLSA_VSA_V1_PREDICATE_TYPE, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaVerifier, decode_postcard_with_limits, encode_postcard_bounded,
-  };
-
-  let stmt = sample_slsa_vsa_statement(b"vsa-roundtrip-artifact");
-  stmt.validate().unwrap();
-  stmt.predicate.validate().unwrap();
-
-  // Exact SLSA VSA v1.0 JSON schema round-trip (including camelCase field names and "PASSED"/"FAILED").
-  let json_val = serde_json::to_value(&stmt).unwrap();
-  assert_eq!(json_val["predicateType"], SLSA_VSA_V1_PREDICATE_TYPE);
-  assert_eq!(json_val["predicate"]["verificationResult"], "PASSED");
-  assert_eq!(json_val["predicate"]["timeVerified"], "2026-06-01T12:00:00Z");
-  assert_eq!(json_val["predicate"]["resourceUri"], "pkg:oci/cordis-plugin@1.0.0");
-  assert_eq!(json_val["predicate"]["slsaVersion"], "1.0");
-  assert_eq!(serde_json::from_value::<InTotoStatement<SlsaVerificationSummaryV1>>(json_val).unwrap(), stmt);
-
-  // Minimal VSA omits optional fields in JSON and still round-trips via both JSON and postcard.
-  let min_vsa = SlsaVerificationSummaryV1 {
-    verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/min".to_owned(), version: BTreeMap::new() },
-    time_verified: None,
-    resource_uri: None,
-    policy: None,
-    input_attestations: Vec::new(),
-    verification_result: SlsaVerificationResult::Failed,
-    verified_levels: Vec::new(),
-    dependency_levels: BTreeMap::new(),
-    slsa_version: None,
-  };
-  min_vsa.validate().unwrap();
-  let min_json = serde_json::to_string(&min_vsa).unwrap();
-  assert!(min_json.contains("\"verificationResult\":\"FAILED\""));
-  assert!(min_json.contains("\"verifiedLevels\":[]"));
-  assert!(!min_json.contains("timeVerified"));
-  assert!(!min_json.contains("inputAttestations"));
-  assert!(!min_json.contains("dependencyLevels"));
-  assert_eq!(serde_json::from_str::<SlsaVerificationSummaryV1>(&min_json).unwrap(), min_vsa);
-
-  // Postcard binary round-trip for both rich statement and minimal VSA.
-  let rich_bytes = encode_postcard_bounded(&stmt, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
-  assert_eq!(decode_postcard_with_limits::<InTotoStatement<SlsaVerificationSummaryV1>>(&rich_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap(), stmt);
-  let min_bytes = encode_postcard_bounded(&min_vsa, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
-  assert_eq!(decode_postcard_with_limits::<SlsaVerificationSummaryV1>(&min_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap(), min_vsa);
-
-  // Structural & bounds validation.
-  let base = stmt.predicate;
-  let mut empty_id = base.clone();
-  empty_id.verifier.id.clear();
-  assert!(matches!(empty_id.validate(), Err(IntegrityError::Serialization(_))));
-
-  let mut bad_ts = base.clone();
-  bad_ts.time_verified = Some("2025-02-29T00:00:00Z".to_owned());
-  assert!(matches!(bad_ts.validate(), Err(IntegrityError::Serialization(_))));
-
-  let mut empty_level = base.clone();
-  empty_level.verified_levels.push(String::new());
-  assert!(matches!(empty_level.validate(), Err(IntegrityError::Serialization(_))));
-
-  let mut long_level = base.clone();
-  long_level.verified_levels.push("L".repeat(MAX_SLSA_VSA_LEVEL_BYTES + 1));
-  assert!(matches!(long_level.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA VSA verifiedLevel bytes", .. })));
-
-  let mut too_many_levels = base.clone();
-  too_many_levels.verified_levels = (0..=MAX_SLSA_VSA_VERIFIED_LEVELS).map(|i| format!("LEVEL_{i}")).collect();
-  assert!(matches!(too_many_levels.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA VSA verifiedLevels", .. })));
-
-  let mut too_many_dep_levels = base.clone();
-  too_many_dep_levels.dependency_levels = (0..=MAX_SLSA_VSA_DEPENDENCY_LEVELS).map(|i| (format!("DEP_{i}"), i as u64)).collect();
-  assert!(matches!(too_many_dep_levels.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA VSA dependencyLevels", .. })));
-
-  let mut long_slsa_ver = base.clone();
-  long_slsa_ver.slsa_version = Some("1".repeat(MAX_SLSA_VSA_VERSION_BYTES + 1));
-  assert!(matches!(long_slsa_ver.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA VSA slsaVersion bytes", .. })));
-
-  let mut too_many_inputs = base;
-  too_many_inputs.input_attestations = (0..=MAX_IN_TOTO_SUBJECTS).map(|i| ResourceDescriptor { uri: Some(format!("https://cordis.dev/att/{i}")), ..ResourceDescriptor::default() }).collect();
-  assert!(matches!(too_many_inputs.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA VSA inputAttestations", .. })));
-}
-
 #[test]
 fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
-  use cordis_integrity::{SlsaVerificationSummaryV1, SlsaVsaVerifier, decode_postcard, write_varint_u64};
+  use cordis_integrity::{decode_postcard, write_varint_u64};
 
   fn push_postcard_str(buf: &mut Vec<u8>, s: &str) {
     write_varint_u64(buf, s.len() as u64);
@@ -1525,40 +1235,7 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   dup_builder_postcard.push(0u8); // builder_dependencies=[]
   assert_eq!(decode_postcard::<SlsaBuilder>(&dup_builder_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
-  // 6. SlsaVsaVerifier::version duplicate keys in JSON & postcard.
-  let dup_vsa_ver_json = r#"{"id":"https://verifier/v1","version":{"v":"1.0","v":"2.0"}}"#;
-  let err = serde_json::from_str::<SlsaVsaVerifier>(dup_vsa_ver_json).unwrap_err().to_string();
-  assert!(err.contains("duplicate key"), "expected duplicate key error for SlsaVsaVerifier::version, got: {err}");
-
-  let mut dup_vsa_ver_postcard = Vec::new();
-  push_postcard_str(&mut dup_vsa_ver_postcard, "https://verifier/v1");
-  dup_vsa_ver_postcard.push(2u8);
-  push_postcard_str(&mut dup_vsa_ver_postcard, "v");
-  push_postcard_str(&mut dup_vsa_ver_postcard, "1.0");
-  push_postcard_str(&mut dup_vsa_ver_postcard, "v");
-  push_postcard_str(&mut dup_vsa_ver_postcard, "2.0");
-  assert_eq!(decode_postcard::<SlsaVsaVerifier>(&dup_vsa_ver_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
-
-  // 7. SlsaVerificationSummaryV1::dependency_levels duplicate keys in JSON & postcard.
-  let dup_dep_levels_json = r#"{"verifier":{"id":"https://verifier/v1"},"verificationResult":"PASSED","dependencyLevels":{"L2":1,"L2":2}}"#;
-  let err = serde_json::from_str::<SlsaVerificationSummaryV1>(dup_dep_levels_json).unwrap_err().to_string();
-  assert!(err.contains("duplicate key"), "expected duplicate key error for dependencyLevels, got: {err}");
-
-  let mut dup_vsa_postcard = Vec::new();
-  push_postcard_str(&mut dup_vsa_postcard, "https://verifier/v1");
-  dup_vsa_postcard.push(0u8); // verifier.version = {}
-  dup_vsa_postcard.extend_from_slice(&[0u8, 0u8, 0u8, 0u8]); // time_verified, resource_uri, policy, input_attestations
-  dup_vsa_postcard.push(0u8); // verification_result = Passed
-  dup_vsa_postcard.push(0u8); // verified_levels = []
-  dup_vsa_postcard.push(2u8); // dependency_levels len = 2
-  push_postcard_str(&mut dup_vsa_postcard, "L2");
-  dup_vsa_postcard.push(1u8);
-  push_postcard_str(&mut dup_vsa_postcard, "L2");
-  dup_vsa_postcard.push(2u8);
-  dup_vsa_postcard.push(0u8); // slsa_version = None
-  assert_eq!(decode_postcard::<SlsaVerificationSummaryV1>(&dup_vsa_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
-
-  // 8. Duplicate struct fields in DSSE envelope JSON rejected.
+  // 6. Duplicate struct fields in DSSE envelope JSON rejected.
   let dup_dsse_json = r#"{"payloadType":"a","payloadType":"b","payload":"","signatures":[]}"#;
   assert!(matches!(DsseEnvelope::from_json(dup_dsse_json), Err(IntegrityError::Serialization(ref m)) if m.contains("duplicate field")));
 }
@@ -1631,10 +1308,7 @@ fn attestation_enforces_depth_bounds_in_deserialization_and_try_from() {
 
 #[test]
 fn attestation_streaming_bounds_reject_oversized_inputs_without_unbounded_allocation() {
-  use cordis_integrity::{
-    MAX_DSSE_KEYID_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_VERIFIED_LEVELS, PostcardError,
-    SlsaVerificationSummaryV1, SlsaVsaVerifier, decode_postcard, write_varint_u64,
-  };
+  use cordis_integrity::{MAX_DSSE_KEYID_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_SLSA_BUILDER_VERSIONS, PostcardError, decode_postcard, write_varint_u64};
 
   // 1. Streaming JSON bounds on DSSE envelope (too many signatures, oversized keyid, empty payloadType).
   let sigs_json: Vec<String> = (0..=MAX_DSSE_SIGNATURES).map(|_| r#"{"keyid":"aa","sig":""}"#.to_owned()).collect();
@@ -1672,16 +1346,6 @@ fn attestation_streaming_bounds_reject_oversized_inputs_without_unbounded_alloca
   let err = serde_json::from_str::<SlsaBuilder>(&over_builder_ver_json).unwrap_err().to_string();
   assert!(err.contains("SLSA builder.version entries limit exceeded"), "unexpected error: {err}");
 
-  let over_levels: Vec<String> = (0..=MAX_SLSA_VSA_VERIFIED_LEVELS).map(|i| format!(r#""L{i}""#)).collect();
-  let over_levels_json = format!(r#"{{"verifier":{{"id":"https://v/v1"}},"verificationResult":"PASSED","verifiedLevels":[{}]}}"#, over_levels.join(","));
-  let err = serde_json::from_str::<SlsaVerificationSummaryV1>(&over_levels_json).unwrap_err().to_string();
-  assert!(err.contains("SLSA VSA verifiedLevels limit exceeded"), "unexpected error: {err}");
-
-  let over_dep_levels: Vec<String> = (0..=MAX_SLSA_VSA_DEPENDENCY_LEVELS).map(|i| format!(r#""L{i}":{i}"#)).collect();
-  let over_dep_levels_json = format!(r#"{{"verifier":{{"id":"https://v/v1"}},"verificationResult":"PASSED","dependencyLevels":{{{}}}}}"#, over_dep_levels.join(","));
-  let err = serde_json::from_str::<SlsaVerificationSummaryV1>(&over_dep_levels_json).unwrap_err().to_string();
-  assert!(err.contains("SLSA VSA dependencyLevels limit exceeded"), "unexpected error: {err}");
-
   // 3. Crafted postcard length-prefix OOM payloads (claiming 1_000_000 elements) fail via streaming
   // bound checks (`SerdeDeCustom`), NOT merely via premature EOF (`DeserializeUnexpectedEnd`).
   // Note: postcard's `MapAccess::size_hint` returns `Some(len)` (so truncated map headers trigger
@@ -1708,11 +1372,6 @@ fn attestation_streaming_bounds_reject_oversized_inputs_without_unbounded_alloca
     pc_dsse.extend_from_slice(&[0u8, 0u8]); // keyid="", sig=""
   }
   assert_eq!(decode_postcard::<DsseEnvelope>(&pc_dsse), Err(PostcardError::SerdeDeCustom));
-
-  // SlsaVsaVerifier claiming 1_000_000 version entries (MapAccess::size_hint fails immediately).
-  let mut pc_vsa_ver = vec![1u8, b'v']; // id="v"
-  write_varint_u64(&mut pc_vsa_ver, huge_len);
-  assert_eq!(decode_postcard::<SlsaVsaVerifier>(&pc_vsa_ver), Err(PostcardError::SerdeDeCustom));
 
   // InTotoStatement claiming 1_000_000 subjects, supplied with MAX_IN_TOTO_SUBJECTS + 1 empty ResourceDescriptors.
   let mut pc_stmt = vec![1u8, b't']; // statement_type="t"
@@ -1881,9 +1540,8 @@ fn ledger_entry_hash_and_checkpoint_witness_timestamps_verify_and_detect_tamperi
 #[test]
 fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoked_or_tampered() {
   use cordis_integrity::{
-    AttestationLogInclusion, IntegrityLedger, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, VerifyPolicy,
-    anchor_verified_dsse_envelope, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa, verify_dsse_envelope_with_log_inclusion, verify_slsa_provenance_v1_with_log_inclusion,
-    verify_slsa_vsa_v1_with_log_inclusion,
+    AttestationLogInclusion, IntegrityLedger, SlsaProvenancePolicy, VerifyPolicy, anchor_verified_dsse_envelope, anchor_verified_slsa_provenance, verify_dsse_envelope_with_log_inclusion,
+    verify_slsa_provenance_v1_with_log_inclusion,
   };
 
   let short_lived_signer = kp(94);
@@ -1916,41 +1574,14 @@ fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoke
     .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
     .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
 
-  // 2023-11-14T22:20:00Z = 1_700_000_400 (within 3600s of both sign_time=1_700_001_000 and median=1_700_001_200).
-  let vsa_stmt = InTotoStatement::new(
-    vec![ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact))],
-    SLSA_VSA_V1_PREDICATE_TYPE,
-    SlsaVerificationSummaryV1 {
-      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-      time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
-      resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
-      policy: None,
-      input_attestations: Vec::new(),
-      verification_result: SlsaVerificationResult::Passed,
-      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-      dependency_levels: BTreeMap::new(),
-      slsa_version: Some("1.0".to_owned()),
-    },
-  );
-  let vsa_env = DsseEnvelope::sign_statement_deterministic(short_lived_signer.secret_key(), &vsa_stmt).unwrap();
-  let vsa_policy = SlsaVsaPolicy::new()
-    .allow_verifier("https://cordis.dev/verifiers/ci/v1")
-    .require_verified_level("SLSA_BUILD_LEVEL_3")
-    .require_resource_uri("https://cordis.dev/releases/cordis-plugin.wasm")
-    .with_max_age_secs(3600)
-    .require_slsa_version("1.0");
-
   let mut ledger = IntegrityLedger::new();
   let (_, raw_entry) = anchor_verified_dsse_envelope(&mut ledger, &raw_env, &store, KeyRoles::WASM_PLUGIN, sign_time).unwrap();
   let raw_entry = raw_entry.clone();
   let (_, _, prov_entry) = anchor_verified_slsa_provenance(&mut ledger, &prov_env, &store, KeyRoles::WASM_PLUGIN, sign_time, Some("cordis-plugin.wasm"), artifact, &prov_policy).unwrap();
   let prov_entry = prov_entry.clone();
-  let (_, _, vsa_entry) = anchor_verified_slsa_vsa(&mut ledger, &vsa_env, &store, KeyRoles::WASM_PLUGIN, sign_time, Some("cordis-plugin.wasm"), artifact, &vsa_policy).unwrap();
-  let vsa_entry = vsa_entry.clone();
 
   let raw_proof = ledger.merkle_inclusion_proof(raw_entry.seq).unwrap();
   let prov_proof = ledger.merkle_inclusion_proof(prov_entry.seq).unwrap();
-  let vsa_proof = ledger.merkle_inclusion_proof(vsa_entry.seq).unwrap();
 
   let mut cp = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
   // Unsorted witness timestamps whose median is 1_700_001_200 (inside the short-lived key's window).
@@ -1977,12 +1608,6 @@ fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoke
   let (kid, stmt, ts) = verify_slsa_provenance_v1_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &prov_policy, &prov_inc).unwrap();
   assert_eq!(kid, short_lived_signer.public_key().key_id());
   assert_eq!(stmt, prov_stmt);
-  assert_eq!(ts, 1_700_001_200);
-
-  let vsa_inc = AttestationLogInclusion { entry: &vsa_entry, inclusion_proof: &vsa_proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
-  let (kid, stmt, ts) = verify_slsa_vsa_v1_with_log_inclusion(&vsa_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &vsa_policy, &vsa_inc).unwrap();
-  assert_eq!(kid, short_lived_signer.public_key().key_id());
-  assert_eq!(stmt, vsa_stmt);
   assert_eq!(ts, 1_700_001_200);
 
   // Even witness count uses exact integer midpoint without overflow.
@@ -2036,10 +1661,6 @@ fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoke
   assert_eq!(verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &raw_inc), Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id())));
   assert_eq!(
     verify_slsa_provenance_v1_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &prov_policy, &prov_inc),
-    Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id()))
-  );
-  assert_eq!(
-    verify_slsa_vsa_v1_with_log_inclusion(&vsa_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &vsa_policy, &vsa_inc),
     Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id()))
   );
 }
@@ -2417,10 +2038,7 @@ fn attestation_json_facade_roundtrips_and_enforces_limits() {
 
 #[test]
 fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
-  use cordis_integrity::{
-    PathDelegation, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, verify_slsa_provenance_v1_at,
-    verify_slsa_vsa_v1_at,
-  };
+  use cordis_integrity::{PathDelegation, SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
 
   let signer = kp(181);
   let mut store = TrustStore::new();
@@ -2444,7 +2062,7 @@ fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
   assert_eq!(verified_kid, kid);
   assert_eq!(verified_payload, b"payload");
 
-  // Build SLSA provenance and VSA statements for an authorized subject ("acme/plugin.wasm").
+  // Build SLSA provenance statement for an authorized subject ("acme/plugin.wasm").
   let mut prov_stmt = sample_slsa_statement(artifact);
   prov_stmt.subject = vec![ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact))];
   let prov_meta = prov_stmt.predicate.run_details.metadata.as_mut().unwrap();
@@ -2458,46 +2076,13 @@ fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
 
   let (prov_kid_inferred, _) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap();
   assert_eq!(prov_kid_inferred, kid);
-  assert_eq!(verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &prov_policy), Err(expected_empty.clone()));
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &prov_policy), Err(expected_empty));
   assert_eq!(
     verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some("other/plugin.wasm"), artifact, &prov_policy),
     Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
   );
   let (prov_kid, _) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some("acme/plugin.wasm"), artifact, &prov_policy).unwrap();
   assert_eq!(prov_kid, kid);
-
-  // SLSA VSA enforces the same active TUF delegations.
-  let vsa_stmt = InTotoStatement::new(
-    vec![ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact))],
-    SLSA_VSA_V1_PREDICATE_TYPE,
-    SlsaVerificationSummaryV1 {
-      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-      time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
-      resource_uri: Some("https://cordis.dev/releases/acme/plugin.wasm".to_owned()),
-      policy: None,
-      input_attestations: Vec::new(),
-      verification_result: SlsaVerificationResult::Passed,
-      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-      dependency_levels: BTreeMap::new(),
-      slsa_version: Some("1.0".to_owned()),
-    },
-  );
-  let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
-  let vsa_policy = SlsaVsaPolicy::new()
-    .allow_verifier("https://cordis.dev/verifiers/ci/v1")
-    .require_verified_level("SLSA_BUILD_LEVEL_3")
-    .require_resource_uri("https://cordis.dev/releases/acme/plugin.wasm")
-    .require_slsa_version("1.0");
-
-  let (vsa_kid_inferred, _) = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap();
-  assert_eq!(vsa_kid_inferred, kid);
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &vsa_policy), Err(expected_empty));
-  assert_eq!(
-    verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some("other/plugin.wasm"), artifact, &vsa_policy),
-    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
-  );
-  let (vsa_kid, _) = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some("acme/plugin.wasm"), artifact, &vsa_policy).unwrap();
-  assert_eq!(vsa_kid, kid);
 }
 
 #[test]
@@ -2552,10 +2137,7 @@ fn sha256_bytes_matches_fips_180_4_vectors() {
 
 #[test]
 fn in_toto_and_slsa_verify_sha256_subject_digests() {
-  use cordis_integrity::{
-    SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, encode_hex_lower, sha256_bytes, verify_slsa_provenance_v1_at,
-    verify_slsa_vsa_v1_at,
-  };
+  use cordis_integrity::{SlsaProvenancePolicy, encode_hex_lower, sha256_bytes, verify_slsa_provenance_v1_at};
 
   let artifact = b"\x00asm\x01\x00\x00\x00standard-in-toto-sha256-artifact";
   let art_b = b"second-artifact-bytes";
@@ -2636,45 +2218,18 @@ fn in_toto_and_slsa_verify_sha256_subject_digests() {
     Err(IntegrityError::Sha256DigestMismatch { .. })
   ));
 
-  // End-to-end DSSE-signed SLSA VSA v1.0 with sha256-only subject.
-  let vsa_stmt = InTotoStatement::new(
-    vec![ResourceDescriptor::with_sha256("cordis-plugin.wasm", actual_sha256)],
-    SLSA_VSA_V1_PREDICATE_TYPE,
-    SlsaVerificationSummaryV1 {
-      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-      time_verified: Some("2023-11-14T22:13:20Z".to_owned()),
-      resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
-      policy: None,
-      input_attestations: Vec::new(),
-      verification_result: SlsaVerificationResult::Passed,
-      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-      dependency_levels: BTreeMap::new(),
-      slsa_version: Some("1.0".to_owned()),
-    },
-  );
-  let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
-  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
-  let (vsa_kid, _) = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &vsa_policy).unwrap();
-  assert_eq!(vsa_kid, signer.public_key().key_id());
-  assert!(matches!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, b"tampered", &vsa_policy), Err(IntegrityError::Sha256DigestMismatch { .. })));
-
   #[cfg(feature = "ledger")]
   {
-    use cordis_integrity::{IntegrityLedger, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa};
+    use cordis_integrity::{IntegrityLedger, anchor_verified_slsa_provenance};
     let mut ledger = IntegrityLedger::new();
     let (_, _, e1) = anchor_verified_slsa_provenance(&mut ledger, &prov_env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &prov_policy).unwrap();
     assert_eq!(e1.seq, 0);
-    let (_, _, e2) = anchor_verified_slsa_vsa(&mut ledger, &vsa_env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &vsa_policy).unwrap();
-    assert_eq!(e2.seq, 1);
   }
 }
 
 #[test]
-fn default_slsa_and_vsa_policies_enforce_future_skew_without_explicit_bounds() {
-  use cordis_integrity::{
-    DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier,
-    verify_slsa_provenance_v1_at, verify_slsa_vsa_v1_at, verify_unix_timestamp_freshness,
-  };
+fn default_slsa_policies_enforce_future_skew_without_explicit_bounds() {
+  use cordis_integrity::{DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, SlsaProvenancePolicy, verify_slsa_provenance_v1_at, verify_unix_timestamp_freshness};
 
   let signer = kp(211);
   let mut store = TrustStore::new();
@@ -2717,44 +2272,9 @@ fn default_slsa_and_vsa_policies_enforce_future_skew_without_explicit_bounds() {
   prov_policy.verify_at(&no_finished, ts - 10_000).unwrap();
   prov_policy.verify_finished_on_freshness(None, Some(ts - 10_000)).unwrap();
 
-  // Default VSA policy with NO min_time_verified_unix_secs and NO max_age_secs.
-  let vsa_stmt = InTotoStatement::new(
-    vec![ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact))],
-    SLSA_VSA_V1_PREDICATE_TYPE,
-    SlsaVerificationSummaryV1 {
-      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-      time_verified: Some("2026-01-01T00:01:00Z".to_owned()),
-      resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
-      policy: None,
-      input_attestations: Vec::new(),
-      verification_result: SlsaVerificationResult::Passed,
-      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-      dependency_levels: BTreeMap::new(),
-      slsa_version: Some("1.0".to_owned()),
-    },
-  );
-  let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
-  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
-  assert!(vsa_policy.min_time_verified_unix_secs.is_none());
-  assert!(vsa_policy.max_age_secs.is_none());
-
-  vsa_policy.verify_at(&vsa_stmt.predicate, ts).unwrap();
-  vsa_policy.verify_at(&vsa_stmt.predicate, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS).unwrap();
-  assert!(matches!(vsa_policy.verify_at(&vsa_stmt.predicate, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
-  verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, None, artifact, &vsa_policy).unwrap();
-  assert!(matches!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1, None, artifact, &vsa_policy), Err(IntegrityError::PolicyViolation(_))));
-
-  // Omitted timeVerified remains allowed when neither min nor max_age is configured.
-  let mut no_time_vsa = vsa_stmt.predicate.clone();
-  no_time_vsa.time_verified = None;
-  vsa_policy.verify_at(&no_time_vsa, ts - 10_000).unwrap();
-
   #[cfg(feature = "ledger")]
   {
-    use cordis_integrity::{
-      AttestationLogInclusion, IntegrityLedger, VerifyPolicy, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa, verify_slsa_provenance_v1_with_log_inclusion,
-      verify_slsa_vsa_v1_with_log_inclusion,
-    };
+    use cordis_integrity::{AttestationLogInclusion, IntegrityLedger, VerifyPolicy, anchor_verified_slsa_provenance, verify_slsa_provenance_v1_with_log_inclusion};
 
     let log_signer = kp(212);
     let witness = kp(213);
@@ -2764,19 +2284,14 @@ fn default_slsa_and_vsa_policies_enforce_future_skew_without_explicit_bounds() {
     let mut ledger = IntegrityLedger::new();
     let (_, _, prov_entry) = anchor_verified_slsa_provenance(&mut ledger, &prov_env, &store, KeyRoles::WASM_PLUGIN, ts, None, artifact, &prov_policy).unwrap();
     let prov_entry = prov_entry.clone();
-    let (_, _, vsa_entry) = anchor_verified_slsa_vsa(&mut ledger, &vsa_env, &store, KeyRoles::WASM_PLUGIN, ts, None, artifact, &vsa_policy).unwrap();
-    let vsa_entry = vsa_entry.clone();
 
     let prov_proof = ledger.merkle_inclusion_proof(prov_entry.seq).unwrap();
-    let vsa_proof = ledger.merkle_inclusion_proof(vsa_entry.seq).unwrap();
     let mut early_cp = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
     early_cp.cosign(witness.secret_key(), "w1", ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1).unwrap();
     let cp_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(1).at(ts + 1_000);
 
     let prov_inc = AttestationLogInclusion { entry: &prov_entry, inclusion_proof: &prov_proof, checkpoint: &early_cp, checkpoint_policy: &cp_policy };
-    let vsa_inc = AttestationLogInclusion { entry: &vsa_entry, inclusion_proof: &vsa_proof, checkpoint: &early_cp, checkpoint_policy: &cp_policy };
     assert!(matches!(verify_slsa_provenance_v1_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, None, artifact, &prov_policy, &prov_inc), Err(IntegrityError::PolicyViolation(_))));
-    assert!(matches!(verify_slsa_vsa_v1_with_log_inclusion(&vsa_env, &store, KeyRoles::WASM_PLUGIN, None, artifact, &vsa_policy, &vsa_inc), Err(IntegrityError::PolicyViolation(_))));
   }
 }
 
@@ -2817,10 +2332,7 @@ fn sha384_and_sha512_bytes_match_fips_180_4_vectors() {
 
 #[test]
 fn in_toto_and_slsa_verify_sha384_and_sha512_subject_digests() {
-  use cordis_integrity::{
-    SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, encode_hex_lower, sha256_bytes, sha384_bytes, sha512_bytes,
-    verify_slsa_provenance_v1_at, verify_slsa_vsa_v1_at,
-  };
+  use cordis_integrity::{SlsaProvenancePolicy, encode_hex_lower, sha256_bytes, sha384_bytes, sha512_bytes, verify_slsa_provenance_v1_at};
 
   let artifact = b"\x00asm\x01\x00\x00\x00standard-in-toto-sha384-sha512-artifact";
   let art_b = b"second-sha384-sha512-artifact";
@@ -2896,7 +2408,7 @@ fn in_toto_and_slsa_verify_sha384_and_sha512_subject_digests() {
   assert!(matches!(multi.verify_subject_sha384(Some("a.wasm"), art_b), Err(IntegrityError::Sha384DigestMismatch { .. })));
   assert!(matches!(multi.verify_subject_sha512(Some("b.wasm"), artifact), Err(IntegrityError::Sha512DigestMismatch { .. })));
 
-  // End-to-end DSSE-signed SLSA Provenance v1.0 and SLSA VSA v1.0 with sha384-only and sha512-only subjects.
+  // End-to-end DSSE-signed SLSA Provenance v1.0 with sha384-only and sha512-only subjects.
   let signer = kp(214);
   let mut store = TrustStore::new();
   store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
@@ -2907,7 +2419,7 @@ fn in_toto_and_slsa_verify_sha384_and_sha512_subject_digests() {
     [(ResourceDescriptor::with_sha384("cordis-plugin.wasm", actual_sha384), "sha384"), (ResourceDescriptor::with_sha512("cordis-plugin.wasm", actual_sha512), "sha512")]
   {
     let mut prov_stmt = sample_slsa_statement(artifact);
-    prov_stmt.subject = vec![subject.clone()];
+    prov_stmt.subject = vec![subject];
     let prov_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &prov_stmt).unwrap();
     let (kid, verified) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &prov_policy).unwrap();
     assert_eq!(kid, signer.public_key().key_id());
@@ -2919,40 +2431,12 @@ fn in_toto_and_slsa_verify_sha384_and_sha512_subject_digests() {
       "sha512" => assert!(matches!(tampered, Err(IntegrityError::Sha512DigestMismatch { .. }))),
       _ => unreachable!(),
     }
-
-    let vsa_stmt = InTotoStatement::new(
-      vec![subject],
-      SLSA_VSA_V1_PREDICATE_TYPE,
-      SlsaVerificationSummaryV1 {
-        verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-        time_verified: Some("2026-01-01T00:01:00Z".to_owned()),
-        resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
-        policy: None,
-        input_attestations: Vec::new(),
-        verification_result: SlsaVerificationResult::Passed,
-        verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-        dependency_levels: BTreeMap::new(),
-        slsa_version: Some("1.0".to_owned()),
-      },
-    );
-    let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
-    let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
-    verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &vsa_policy).unwrap();
-    let vsa_tampered = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, b"tampered", &vsa_policy);
-    match expected_mismatch {
-      "sha384" => assert!(matches!(vsa_tampered, Err(IntegrityError::Sha384DigestMismatch { .. }))),
-      "sha512" => assert!(matches!(vsa_tampered, Err(IntegrityError::Sha512DigestMismatch { .. }))),
-      _ => unreachable!(),
-    }
   }
 }
 
 #[test]
 fn verify_single_subject_attestation_on_delegated_store_resolves_subject_name() {
-  use cordis_integrity::{
-    PathDelegation, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, verify_slsa_provenance_v1_at,
-    verify_slsa_vsa_v1_at,
-  };
+  use cordis_integrity::{PathDelegation, SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
 
   let signer = kp(186);
   let mut store = TrustStore::new();
@@ -2990,7 +2474,7 @@ fn verify_single_subject_attestation_on_delegated_store_resolves_subject_name() 
   // Unnamed single subject fails closed under active delegations.
   let mut unnamed_desc = ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact));
   unnamed_desc.name = None;
-  let unnamed_env = make_prov_env(vec![unnamed_desc.clone()]);
+  let unnamed_env = make_prov_env(vec![unnamed_desc]);
   assert_eq!(
     verify_slsa_provenance_v1_at(&unnamed_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy),
     Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: String::new() })
@@ -2999,39 +2483,6 @@ fn verify_single_subject_attestation_on_delegated_store_resolves_subject_name() 
   // Multi-subject statement still requires explicit subject_name.
   let multi_env = make_prov_env(vec![ResourceDescriptor::with_blake3("acme/a.wasm", blake3_hash(artifact)), ResourceDescriptor::with_blake3("acme/b.wasm", blake3_hash(artifact))]);
   assert!(matches!(verify_slsa_provenance_v1_at(&multi_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(IntegrityError::Serialization(_))));
-
-  // Same single-subject delegation behavior for SLSA VSA.
-  let make_vsa_env = |subject: ResourceDescriptor| {
-    let stmt = InTotoStatement::new(
-      vec![subject],
-      SLSA_VSA_V1_PREDICATE_TYPE,
-      SlsaVerificationSummaryV1 {
-        verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-        time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
-        resource_uri: Some("https://cordis.dev/releases/acme/plugin.wasm".to_owned()),
-        policy: None,
-        input_attestations: Vec::new(),
-        verification_result: SlsaVerificationResult::Passed,
-        verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-        dependency_levels: BTreeMap::new(),
-        slsa_version: Some("1.0".to_owned()),
-      },
-    );
-    DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap()
-  };
-  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
-  let vsa_ok = make_vsa_env(ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact)));
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ok, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid);
-  let vsa_unauth = make_vsa_env(ResourceDescriptor::with_blake3("other/plugin.wasm", blake3_hash(artifact)));
-  assert_eq!(
-    verify_slsa_vsa_v1_at(&vsa_unauth, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy),
-    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
-  );
-  let vsa_unnamed = make_vsa_env(unnamed_desc);
-  assert_eq!(
-    verify_slsa_vsa_v1_at(&vsa_unnamed, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy),
-    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: String::new() })
-  );
 }
 
 #[test]
@@ -3068,10 +2519,7 @@ fn slsa_provenance_rejects_future_started_on_without_finished_on() {
 
 #[test]
 fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
-  use cordis_integrity::{
-    PathDelegation, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, verify_slsa_provenance_v1_at,
-    verify_slsa_vsa_v1_at,
-  };
+  use cordis_integrity::{PathDelegation, SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
 
   let key_a = kp(190);
   let key_b = kp(191);
@@ -3088,7 +2536,6 @@ fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
     .allow_builder("https://cordis.dev/builders/ci/v1")
     .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
     .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
-  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
 
   let make_prov_stmt = |subject: ResourceDescriptor| {
     let mut stmt = sample_slsa_statement(artifact);
@@ -3098,33 +2545,16 @@ fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
     meta.finished_on = Some("2023-11-14T22:20:00Z".to_owned());
     stmt
   };
-  let make_vsa_stmt = |subject: ResourceDescriptor| {
-    InTotoStatement::new(
-      vec![subject],
-      SLSA_VSA_V1_PREDICATE_TYPE,
-      SlsaVerificationSummaryV1 {
-        verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
-        time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
-        resource_uri: Some("https://cordis.dev/releases/plugins/team-b/pkg.wasm".to_owned()),
-        policy: None,
-        input_attestations: Vec::new(),
-        verification_result: SlsaVerificationResult::Passed,
-        verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
-        dependency_levels: BTreeMap::new(),
-        slsa_version: Some("1.0".to_owned()),
-      },
-    )
-  };
   let cosign_stmt = |stmt_a: DsseEnvelope, stmt_b: DsseEnvelope| {
     let mut env = stmt_a;
     env.signatures.extend(stmt_b.signatures);
     env
   };
 
-  // 1. Co-signed Provenance & VSA with [sig(Key A), sig(Key B)] for plugins/team-b/pkg.wasm:
+  // 1. Co-signed Provenance with [sig(Key A), sig(Key B)] for plugins/team-b/pkg.wasm:
   //    subject_name = None matches subject_name = Some(...) and returns kid_b, independent of order.
   let team_b_subject = ResourceDescriptor::with_blake3("plugins/team-b/pkg.wasm", blake3_hash(artifact));
-  let prov_stmt = make_prov_stmt(team_b_subject.clone());
+  let prov_stmt = make_prov_stmt(team_b_subject);
   let prov_a = DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &prov_stmt).unwrap();
   let prov_b = DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &prov_stmt).unwrap();
   let prov_ab = cosign_stmt(prov_a.clone(), prov_b.clone());
@@ -3134,42 +2564,21 @@ fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
   assert_eq!(verify_slsa_provenance_v1_at(&prov_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_b);
   assert_eq!(verify_slsa_provenance_v1_at(&prov_ba, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_b);
 
-  let vsa_stmt = make_vsa_stmt(team_b_subject);
-  let vsa_a = DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &vsa_stmt).unwrap();
-  let vsa_b = DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &vsa_stmt).unwrap();
-  let vsa_ab = cosign_stmt(vsa_a.clone(), vsa_b.clone());
-  let vsa_ba = cosign_stmt(vsa_b.clone(), vsa_a.clone());
-
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ab, &store, KeyRoles::WASM_PLUGIN, now, Some("plugins/team-b/pkg.wasm"), artifact, &vsa_policy).unwrap().0, kid_b);
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_b);
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ba, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_b);
-
   // 2. Prepended differently-scoped signature DoS attempt (untrusted + Key A prepended ahead of Key B).
   let prov_untrusted = DsseEnvelope::sign_statement_deterministic(untrusted.secret_key(), &prov_stmt).unwrap();
   let mut prov_dos = prov_untrusted;
-  prov_dos.signatures.extend(prov_a.signatures.clone());
-  prov_dos.signatures.extend(prov_b.signatures.clone());
+  prov_dos.signatures.extend(prov_a.signatures);
+  prov_dos.signatures.extend(prov_b.signatures);
   assert_eq!(verify_slsa_provenance_v1_at(&prov_dos, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_b);
-
-  let vsa_untrusted = DsseEnvelope::sign_statement_deterministic(untrusted.secret_key(), &vsa_stmt).unwrap();
-  let mut vsa_dos = vsa_untrusted;
-  vsa_dos.signatures.extend(vsa_a.signatures);
-  vsa_dos.signatures.extend(vsa_b.signatures);
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_dos, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_b);
 
   // 3. Neither signer delegated to decoded subject path -> UnauthorizedTargetPath (matching Some(...)).
   let team_c_subject = ResourceDescriptor::with_blake3("plugins/team-c/pkg.wasm", blake3_hash(artifact));
-  let unauth_prov_stmt = make_prov_stmt(team_c_subject.clone());
+  let unauth_prov_stmt = make_prov_stmt(team_c_subject);
   let unauth_prov =
     cosign_stmt(DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unauth_prov_stmt).unwrap(), DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unauth_prov_stmt).unwrap());
   let expected_unauth = IntegrityError::UnauthorizedTargetPath { key_id: kid_a, role: KeyRoles::WASM_PLUGIN, target_path: "plugins/team-c/pkg.wasm".into() };
   assert_eq!(verify_slsa_provenance_v1_at(&unauth_prov, &store, KeyRoles::WASM_PLUGIN, now, Some("plugins/team-c/pkg.wasm"), artifact, &prov_policy).unwrap_err(), expected_unauth);
   assert_eq!(verify_slsa_provenance_v1_at(&unauth_prov, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap_err(), expected_unauth);
-
-  let unauth_vsa_stmt = make_vsa_stmt(team_c_subject);
-  let unauth_vsa =
-    cosign_stmt(DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unauth_vsa_stmt).unwrap(), DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unauth_vsa_stmt).unwrap());
-  assert_eq!(verify_slsa_vsa_v1_at(&unauth_vsa, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap_err(), expected_unauth);
 
   // Corrupted second signature from authorized Key B still fails with UnauthorizedTargetPath from Key A.
   let mut bad_second_sig = prov_ab.clone();
@@ -3182,7 +2591,7 @@ fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
   // 4. Unnamed subject (subject.name == None): rejected under active delegations, accepted on unrestricted store.
   let mut unnamed_subject = ResourceDescriptor::with_blake3("plugins/team-b/pkg.wasm", blake3_hash(artifact));
   unnamed_subject.name = None;
-  let unnamed_prov_stmt = make_prov_stmt(unnamed_subject.clone());
+  let unnamed_prov_stmt = make_prov_stmt(unnamed_subject);
   let unnamed_prov = cosign_stmt(
     DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unnamed_prov_stmt).unwrap(),
     DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unnamed_prov_stmt).unwrap(),
@@ -3190,38 +2599,27 @@ fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
   let expected_unnamed = IntegrityError::UnauthorizedTargetPath { key_id: kid_a, role: KeyRoles::WASM_PLUGIN, target_path: String::new() };
   assert_eq!(verify_slsa_provenance_v1_at(&unnamed_prov, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap_err(), expected_unnamed);
 
-  let unnamed_vsa_stmt = make_vsa_stmt(unnamed_subject);
-  let unnamed_vsa =
-    cosign_stmt(DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unnamed_vsa_stmt).unwrap(), DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unnamed_vsa_stmt).unwrap());
-  assert_eq!(verify_slsa_vsa_v1_at(&unnamed_vsa, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap_err(), expected_unnamed);
-
   let mut unrestricted_store = TrustStore::new();
   unrestricted_store.insert_with_window_and_roles(key_a.public_key().clone(), Some(1_600_000_000), Some(1_800_000_000), KeyRoles::WASM_PLUGIN).unwrap();
   assert_eq!(verify_slsa_provenance_v1_at(&unnamed_prov, &unrestricted_store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_a);
-  assert_eq!(verify_slsa_vsa_v1_at(&unnamed_vsa, &unrestricted_store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_a);
 
   // 5. Forged/unauthenticated malformed-JSON payload is rejected before JSON decoding.
   let forged_env = DsseEnvelope::sign_deterministic(untrusted.secret_key(), IN_TOTO_PAYLOAD_TYPE, b"not-valid-json{{{").unwrap();
   let untrusted_kid = untrusted.public_key().key_id();
   assert_eq!(verify_slsa_provenance_v1_at(&forged_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(IntegrityError::UntrustedKey(untrusted_kid)));
-  assert_eq!(verify_slsa_vsa_v1_at(&forged_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy), Err(IntegrityError::UntrustedKey(untrusted_kid)));
 
   let mut tampered_env = DsseEnvelope::sign_deterministic(key_a.secret_key(), IN_TOTO_PAYLOAD_TYPE, b"{\"valid\":true}").unwrap();
   tampered_env.payload = "bm90LXZhbGlkLWpzb257e3s=".to_owned();
   assert_eq!(verify_slsa_provenance_v1_at(&tampered_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(IntegrityError::VerificationFailed));
-  assert_eq!(verify_slsa_vsa_v1_at(&tampered_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy), Err(IntegrityError::VerificationFailed));
 
   // 6. Ledger-anchored callers inherit the fix automatically.
   #[cfg(feature = "ledger")]
   {
-    use cordis_integrity::{IntegrityLedger, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa};
+    use cordis_integrity::{IntegrityLedger, anchor_verified_slsa_provenance};
     let mut ledger = IntegrityLedger::new();
     let (p_kid, _, e0) = anchor_verified_slsa_provenance(&mut ledger, &prov_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap();
     assert_eq!(p_kid, kid_b);
     assert_eq!(e0.seq, 0);
-    let (v_kid, _, e1) = anchor_verified_slsa_vsa(&mut ledger, &vsa_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap();
-    assert_eq!(v_kid, kid_b);
-    assert_eq!(e1.seq, 1);
   }
 }
 

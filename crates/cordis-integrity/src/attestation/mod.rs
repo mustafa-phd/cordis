@@ -1,6 +1,6 @@
 //! DSSE (Dead Simple Signing Envelope), in-toto Attestation Statement v1,
-//! SLSA Provenance v1.0, and SLSA Verification Summary Attestation (VSA) v1.0
-//! supply-chain attestation primitives backed by ML-DSA-65 and [`TrustStore`].
+//! and SLSA Provenance v1.0 supply-chain attestation primitives backed by
+//! ML-DSA-65 and [`TrustStore`].
 
 macro_rules! impl_dual_format_serialize {
   (@field $self:ident, $hr:ident, $st:ident, $field:ident => $wire:literal) => {
@@ -112,13 +112,11 @@ mod in_toto;
 mod json;
 mod slsa;
 mod value;
-mod vsa;
 
 pub use dsse::{DsseEnvelope, DsseSignature, dsse_pae};
 pub use in_toto::{InTotoPredicate, InTotoStatement, ResourceDescriptor};
 pub use slsa::{DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails, verify_unix_timestamp_freshness};
 pub use value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES};
-pub use vsa::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier};
 
 use crate::codec::is_lowercase_hex;
 use crate::error::{IntegrityError, OptionSeed, bounded_str_seed, check_bounded_str, check_limit};
@@ -250,7 +248,6 @@ pub const DSSE_PAE_PREFIX: &str = "DSSEv1";
 pub const IN_TOTO_STATEMENT_V1_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const IN_TOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 pub const SLSA_PROVENANCE_V1_PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
-pub const SLSA_VSA_V1_PREDICATE_TYPE: &str = "https://slsa.dev/verification_summary/v1";
 pub const DSSE_ATTESTATION_LEDGER_KIND: &str = "dsse_attestation";
 pub const MAX_DSSE_ENVELOPE_BYTES: usize = 512 * 1024;
 pub const MAX_DSSE_PAYLOAD_TYPE_BYTES: usize = 256;
@@ -269,10 +266,6 @@ pub const MAX_SLSA_BUILDER_VERSION_KEY_BYTES: usize = 128;
 pub const MAX_SLSA_BUILDER_VERSION_VALUE_BYTES: usize = 256;
 pub const MAX_SLSA_INVOCATION_ID_BYTES: usize = 256;
 pub const MAX_SLSA_TIMESTAMP_BYTES: usize = 64;
-pub const MAX_SLSA_VSA_VERIFIED_LEVELS: usize = 32;
-pub const MAX_SLSA_VSA_LEVEL_BYTES: usize = 128;
-pub const MAX_SLSA_VSA_DEPENDENCY_LEVELS: usize = 32;
-pub const MAX_SLSA_VSA_VERSION_BYTES: usize = 64;
 
 const MAX_DSSE_SIG_B64_BYTES: usize = ML_DSA_65_SIGNATURE_LEN.div_ceil(3) * 4;
 const MAX_DSSE_PAYLOAD_B64_BYTES: usize = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3) * 4;
@@ -363,21 +356,6 @@ pub fn verify_slsa_provenance_v1(
   verify_slsa_provenance_v1_at(envelope, store, required_role, current_unix_secs("verify_slsa_provenance_v1_at")?, subject_name, artifact_bytes, policy)
 }
 
-/// Verifies a DSSE-wrapped SLSA Verification Summary Attestation (VSA) v1.0 against `store`, `artifact_bytes`, and `policy` at `now_unix_secs`.
-pub fn verify_slsa_vsa_v1_at(
-  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaVsaPolicy,
-) -> Result<(Blake3Hash, InTotoStatement<SlsaVerificationSummaryV1>), IntegrityError> {
-  let (signer_id, _, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |v| policy.verify_validated(v, Some(now_unix_secs)))?;
-  Ok((signer_id, stmt))
-}
-
-/// Verifies a DSSE-wrapped SLSA Verification Summary Attestation (VSA) v1.0 at the current system wall clock.
-pub fn verify_slsa_vsa_v1(
-  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaVsaPolicy,
-) -> Result<(Blake3Hash, InTotoStatement<SlsaVerificationSummaryV1>), IntegrityError> {
-  verify_slsa_vsa_v1_at(envelope, store, required_role, current_unix_secs("verify_slsa_vsa_v1_at")?, subject_name, artifact_bytes, policy)
-}
-
 #[cfg(feature = "ledger")]
 fn append_dsse_digest<'a>(ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, payload: &[u8]) -> Result<&'a crate::ledger::LedgerEntry, IntegrityError> {
   let digest = DsseEnvelope::digest_parts(&envelope.payload_type, payload);
@@ -404,19 +382,6 @@ pub fn anchor_verified_slsa_provenance<'a>(
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
   let (signer_id, payload, stmt) =
     verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |p| policy.verify_validated(p, Some(now_unix_secs)))?;
-  Ok((signer_id, stmt, append_dsse_digest(ledger, envelope, &payload)?))
-}
-
-/// Verifies a DSSE-wrapped SLSA Verification Summary Attestation (VSA) v1.0 against `store`, `artifact_bytes`, and `policy`,
-/// and anchors its canonical envelope digest into `ledger` under [`DSSE_ATTESTATION_LEDGER_KIND`].
-#[cfg(feature = "ledger")]
-#[allow(clippy::too_many_arguments)]
-pub fn anchor_verified_slsa_vsa<'a>(
-  ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
-  policy: &SlsaVsaPolicy,
-) -> Result<(Blake3Hash, InTotoStatement<SlsaVerificationSummaryV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
-  let (signer_id, payload, stmt) =
-    verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |v| policy.verify_validated(v, Some(now_unix_secs)))?;
   Ok((signer_id, stmt, append_dsse_digest(ledger, envelope, &payload)?))
 }
 
@@ -495,21 +460,6 @@ pub fn verify_slsa_provenance_v1_with_log_inclusion(
   let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
   let (signer_id, payload, stmt) =
     verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |p| policy.verify_validated(p, Some(log_timestamp)))?;
-  verify_inclusion_digest(inclusion, envelope, &payload)?;
-  Ok((signer_id, stmt, log_timestamp))
-}
-
-/// Verifies a DSSE-wrapped SLSA Verification Summary Attestation (VSA) v1.0 offline against `store`,
-/// `artifact_bytes`, and `policy` using the authenticated witness timestamp from `inclusion`.
-///
-/// Returns `(signer_key_id, verified_statement, verified_log_timestamp_unix_secs)`.
-#[cfg(feature = "ledger")]
-pub fn verify_slsa_vsa_v1_with_log_inclusion(
-  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaVsaPolicy, inclusion: &AttestationLogInclusion<'_>,
-) -> Result<(Blake3Hash, InTotoStatement<SlsaVerificationSummaryV1>, u64), IntegrityError> {
-  let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
-  let (signer_id, payload, stmt) =
-    verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |v| policy.verify_validated(v, Some(log_timestamp)))?;
   verify_inclusion_digest(inclusion, envelope, &payload)?;
   Ok((signer_id, stmt, log_timestamp))
 }

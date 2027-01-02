@@ -267,7 +267,6 @@ fn clear_active_hash_slot(active: &mut [Option<ActiveHashTile>], lvl: usize) {
 #[derive(Clone)]
 enum LedgerTileStoreInner {
   HashIndex(Box<HashTileIndex>),
-  Memory(Box<MemoryLevels>),
   External { store: Arc<dyn MerkleTileStore>, active: Vec<Option<ActiveHashTile>>, active_data: Option<ActiveDataTile> },
 }
 impl Default for LedgerTileStoreInner {
@@ -286,9 +285,6 @@ impl LedgerTileStore {
       index.push_leaf_hash(seq, cur);
     }
   }
-  pub(in crate::transparency) fn memory() -> Self {
-    Self(LedgerTileStoreInner::Memory(Box::default()))
-  }
   pub(in crate::transparency) fn external(store: Arc<dyn MerkleTileStore>) -> Self {
     Self(LedgerTileStoreInner::External { store, active: Vec::new(), active_data: None })
   }
@@ -303,7 +299,6 @@ impl LedgerTileStore {
         index.push_leaf_hash(entry.seq, cur);
         Ok(())
       }
-      LedgerTileStoreInner::Memory(levels) => (levels.push_leaf_entry(entry.clone(), cur), Ok(())).1,
       LedgerTileStoreInner::External { store, active, active_data } => {
         let (seq, (tile_idx, off)) = (entry.seq, tile_level_coords(entry.seq, 0));
         if off + 1 < TILE_WIDTH
@@ -385,10 +380,6 @@ impl LedgerTileStore {
           batch.iter().for_each(|(e, h)| index.push_leaf_hash(e.seq, *h));
           Ok(())
         }
-        LedgerTileStoreInner::Memory(levels) => {
-          batch.iter().for_each(|(e, h)| levels.push_leaf_entry(e.clone(), *h));
-          Ok(())
-        }
         LedgerTileStoreInner::External { store, active, active_data } => {
           let (mut cur_data, mut full_data): (Option<ActiveDataTile>, Vec<ActiveDataTile>) = (None, Vec::new());
           let (mut cur_hashes, mut full_hashes, mut touched_levels): ([Option<ActiveHashTile>; TILE_LEVEL_COUNT], Vec<(u8, ActiveHashTile)>, u8) = ([const { None }; TILE_LEVEL_COUNT], Vec::new(), 0);
@@ -464,11 +455,6 @@ impl LedgerTileStore {
     let Some(TileCoords { tile_idx, offset: off, width, .. }) = tile_coords(tree_size, seq, 0) else { return Ok(None) };
     let (entry, expected_leaf) = match &self.0 {
       LedgerTileStoreInner::HashIndex(_) => return Ok(None),
-      LedgerTileStoreInner::Memory(levels) => {
-        let Some(entry) = levels.read_data_slice(tile_idx, width).and_then(|s| s.get(off)).cloned() else { return Ok(None) };
-        let Some(leaf) = levels.read_slice(0, tile_idx, width).and_then(|s| s.get(off)).copied() else { return Ok(None) };
-        (entry, leaf)
-      }
       LedgerTileStoreInner::External { store, active, active_data } => {
         let entry = if let Some(e) = active_data.as_ref().filter(|d| d.index == tile_idx && d.entries.len() > off).map(|d| d.entries[off].clone()) {
           e
@@ -494,10 +480,11 @@ impl LedgerTileStore {
     Ok(Some(entry))
   }
   pub(in crate::transparency) fn has_leaf(&self, tree_size: u64, seq: u64, cache: &mut ProofTileCache) -> Result<bool, IntegrityError> {
-    let Some(TileCoords { tile_idx, width, .. }) = tile_coords(tree_size, seq, 0) else { return Ok(false) };
+    if tile_coords(tree_size, seq, 0).is_none() {
+      return Ok(false);
+    }
     match &self.0 {
       LedgerTileStoreInner::HashIndex(_) => Ok(false),
-      LedgerTileStoreInner::Memory(levels) => Ok(levels.read_slice(0, tile_idx, width).is_some()),
       LedgerTileStoreInner::External { .. } => Ok(self.complete_subtree_hash(tree_size, seq, 0, cache)?.is_some()),
     }
   }
@@ -505,7 +492,6 @@ impl LedgerTileStore {
     let Some(TileCoords { level, tile_idx, offset: off, count, width }) = tile_coords(tree_size, lo, height) else { return Ok(None) };
     match &self.0 {
       LedgerTileStoreInner::HashIndex(index) => Ok(index.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
-      LedgerTileStoreInner::Memory(levels) => Ok(levels.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
       LedgerTileStoreInner::External { store, active, .. } => match active.get(usize::from(level)).and_then(Option::as_ref).filter(|t| t.index == tile_idx && t.hashes.len() >= off + count) {
         Some(t) => Ok(t.complete_subtree_hash(off, height % 8, count)),
         None => tile_complete_subtree_hash(store.as_ref(), tree_size, lo, height, cache),
@@ -516,7 +502,7 @@ impl LedgerTileStore {
     if !only_if_fast && matches!(self.0, LedgerTileStoreInner::HashIndex(_)) {
       return Ok(None);
     }
-    if only_if_fast && !matches!(self.0, LedgerTileStoreInner::Memory(_) | LedgerTileStoreInner::HashIndex(_)) && hi - pos < TILE_WIDTH as u64 {
+    if only_if_fast && !matches!(self.0, LedgerTileStoreInner::HashIndex(_)) && hi - pos < TILE_WIDTH as u64 {
       return Ok(None);
     }
     tile_subtree_hash_with(pos, hi, |lo, h| self.complete_subtree_hash(tree_size, lo, h, cache))
