@@ -3,7 +3,7 @@ use super::{
   engine::{BoundaryOutcome, InFlight, PendingBoundary, resolve_boundary_outcome},
   in_order::InOrderMode,
   limit_err, make_to, remaining, validate_bootstrap, validate_opt_nonce,
-  walk::{BufferedWalk, HeadState, Seg, WalkBudget, initial_capacity, segs_bytes, shell_bytes, walk_with_sink},
+  walk::{BufferedWalk, ErrorBoundaryDef, HeadState, Seg, WalkBudget, initial_capacity, segs_bytes, shell_bytes, walk_with_sink},
 };
 use crate::{
   error::SsrError,
@@ -16,7 +16,7 @@ use futures_util::stream::FuturesUnordered;
 use std::{collections::VecDeque, prelude::v1::*};
 
 type BlockingPendItem = (u64, Option<Html>, SuspFut);
-async fn resolve_blocking_wave(pending: Vec<BlockingPendItem>, opts: &RenderOptions, to: To) -> Result<Vec<Html>, SsrError> {
+async fn resolve_blocking_wave(pending: Vec<BlockingPendItem>, opts: &RenderOptions, to: To, in_error_boundary: bool) -> Result<Vec<Html>, SsrError> {
   check_aborted(opts.abort_signal.as_ref())?;
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
@@ -35,6 +35,11 @@ async fn resolve_blocking_wave(pending: Vec<BlockingPendItem>, opts: &RenderOpti
       Ok(PendingOutcome::Deferred(_)) => return Err(SsrError::Codec("unexpected deferred outcome in blocking wave".into())),
       Err(e) => Err(e),
     };
+    if let Err(e) = &slot_res
+      && (matches!(e, SsrError::Limit(_)) || (in_error_boundary && (fb.is_none() || opts.error_mode == crate::response::ErrorMode::Strict)))
+    {
+      return Err(slot_res.err().unwrap_or(SsrError::Aborted));
+    }
     resolved[idx] = match resolve_boundary_outcome(slot_res, fb, opts) {
       BoundaryOutcome::Node(n) => n,
       BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
@@ -49,6 +54,7 @@ fn visit_html_children_mut<'a>(node: &'a mut Html, mut f: impl FnMut(&'a mut Htm
     Html::Island(i) => if matches!(i.directive, Some(ClientDirective::Only(_))) { i.fallback.as_mut() } else { Some(&mut i.child) }.is_none_or(|c| f(c, false)),
     Html::ServerIsland(i) => f(&mut i.fallback, false) && i.slots.iter_mut().all(|(_, h)| f(h, false)),
     Html::Suspense(fb, err_fb, _) | Html::Postponed(_, fb, err_fb) => f(fb, true) && err_fb.as_mut().is_none_or(|e| f(e, true)),
+    Html::ErrorBoundary(fb, ch) => f(ch, false) && f(fb, true),
     _ => true,
   }
 }
@@ -60,6 +66,7 @@ struct BlockScan<'a> {
   max_susp: u64,
   resolve_suspense: bool,
   targets: Vec<(&'a mut Html, bool)>,
+  boundaries: Vec<(&'a mut Html, bool)>,
   pending: Vec<BlockingPendItem>,
   err: Option<SsrError>,
 }
@@ -86,6 +93,10 @@ impl<'a> BlockScan<'a> {
         self.targets.push((node, in_fb));
         true
       }
+      Html::ErrorBoundary(_, _) => {
+        self.boundaries.push((node, in_fb));
+        true
+      }
       Html::Text(s) | Html::Raw(s) if !in_fb => {
         self.bytes = self.bytes.saturating_add(s.len());
         self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
@@ -98,30 +109,59 @@ impl<'a> BlockScan<'a> {
     }
   }
 }
+fn resolve_blocking_slice_scoped<'a>(
+  root: &'a mut Html, opts: &'a RenderOptions, to: To, resolve_suspense: bool, in_error_boundary: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, SsrError>> + Send + 'a>> {
+  Box::pin(async move {
+    let mut scan =
+      BlockScan { max_bytes: opts.max_output_bytes.unwrap_or(usize::MAX), max_susp: opts.max_suspense_boundaries.map_or(u64::MAX, |m| m as u64), resolve_suspense, ..BlockScan::default() };
+    let (mut wave_depth, mut roots) = (0usize, vec![(root, false)]);
+    loop {
+      if !roots.into_iter().all(|(node, in_fb)| scan.visit(node, 0, in_fb)) {
+        return Err(scan.err.unwrap_or(SsrError::Aborted));
+      }
+      if scan.pending.is_empty() && scan.boundaries.is_empty() {
+        return Ok(scan.total);
+      }
+      wave_depth += 1;
+      if wave_depth > MAX_BLOCKING_DEPTH {
+        return Err(limit_err("blocking traversal depth", MAX_BLOCKING_DEPTH));
+      }
+      let mut next_roots = Vec::new();
+      if !scan.pending.is_empty() {
+        let resolved = resolve_blocking_wave(std::mem::take(&mut scan.pending), opts, to, in_error_boundary).await?;
+        for ((t, in_fb), n) in std::mem::take(&mut scan.targets).into_iter().zip(resolved) {
+          *t = n;
+          next_roots.push((t, in_fb));
+        }
+      }
+      for (eb_node, in_fb) in std::mem::take(&mut scan.boundaries) {
+        let (fb, mut ch) = match eb_node {
+          Html::ErrorBoundary(fb, ch) => (std::mem::replace(fb.as_mut(), Html::Empty), std::mem::replace(ch.as_mut(), Html::Empty)),
+          _ => continue,
+        };
+        match resolve_blocking_slice_scoped(&mut ch, opts, to, resolve_suspense, true).await {
+          Ok(cnt) => {
+            scan.total = scan.total.saturating_add(cnt);
+            if scan.total > scan.max_susp {
+              return Err(limit_err("suspense boundaries", scan.max_susp as usize));
+            }
+            *eb_node = Html::ErrorBoundary(Box::new(fb), Box::new(ch));
+          }
+          Err(e @ (SsrError::Aborted | SsrError::Limit(_))) => return Err(e),
+          Err(e) => {
+            let _ = opts.notify_error_with_digest(&e);
+            *eb_node = fb;
+            next_roots.push((eb_node, in_fb));
+          }
+        }
+      }
+      roots = next_roots;
+    }
+  })
+}
 pub(super) async fn resolve_blocking_slice_inner(root: &mut Html, opts: &RenderOptions, to: To, resolve_suspense: bool) -> Result<u64, SsrError> {
-  let mut scan = BlockScan { max_bytes: opts.max_output_bytes.unwrap_or(usize::MAX), max_susp: opts.max_suspense_boundaries.map_or(u64::MAX, |m| m as u64), resolve_suspense, ..BlockScan::default() };
-  let (mut wave_depth, mut roots) = (0usize, vec![(root, false)]);
-  loop {
-    if !roots.into_iter().all(|(node, in_fb)| scan.visit(node, 0, in_fb)) {
-      return Err(scan.err.unwrap_or(SsrError::Aborted));
-    }
-    if scan.pending.is_empty() {
-      return Ok(scan.total);
-    }
-    wave_depth += 1;
-    if wave_depth > MAX_BLOCKING_DEPTH {
-      return Err(limit_err("blocking traversal depth", MAX_BLOCKING_DEPTH));
-    }
-    let resolved = resolve_blocking_wave(std::mem::take(&mut scan.pending), opts, to).await?;
-    roots = std::mem::take(&mut scan.targets)
-      .into_iter()
-      .zip(resolved)
-      .map(|((t, in_fb), n)| {
-        *t = n;
-        (t, in_fb)
-      })
-      .collect();
-  }
+  resolve_blocking_slice_scoped(root, opts, to, resolve_suspense, false).await
 }
 pub(super) async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions, to: To) -> Result<u64, SsrError> {
   resolve_blocking_slice_inner(root, opts, to, false).await
@@ -134,6 +174,7 @@ struct AsyncCommonPayload {
   pend: Pend,
   blocked_slots: Vec<u64>,
   slot_scanners: SlotScanners,
+  error_boundaries: Vec<ErrorBoundaryDef>,
   has_island: bool,
 }
 struct AsyncHeadPayload {
@@ -191,14 +232,30 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
         return Ok(Err(AsyncRender::Head(Box::new(AsyncHeadPayload {
           out,
           attrs: root_attrs,
-          common: AsyncCommonPayload { hs: bw.hs, segs: hbw.segs, pend: hbw.pend, blocked_slots: hbw.blocked_slots, slot_scanners: hbw.slot_scanners, has_island },
+          common: AsyncCommonPayload {
+            hs: bw.hs,
+            segs: hbw.segs,
+            pend: hbw.pend,
+            blocked_slots: hbw.blocked_slots,
+            slot_scanners: hbw.slot_scanners,
+            error_boundaries: hbw.error_boundaries,
+            has_island,
+          },
         }))));
       }
     }
     return assemble_sync_final(bw.hs.shell, head_html, out, &root_attrs, has_island, opts, budget.saw_raw).map(Ok);
   }
   bw.segs.extend((!out.is_empty()).then_some(Seg::Html(out)));
-  Ok(Err(AsyncRender::Body(Box::new(AsyncCommonPayload { hs: bw.hs, segs: bw.segs, pend: bw.pend, blocked_slots: bw.blocked_slots, slot_scanners: bw.slot_scanners, has_island }))))
+  Ok(Err(AsyncRender::Body(Box::new(AsyncCommonPayload {
+    hs: bw.hs,
+    segs: bw.segs,
+    pend: bw.pend,
+    blocked_slots: bw.blocked_slots,
+    slot_scanners: bw.slot_scanners,
+    error_boundaries: bw.error_boundaries,
+    has_island,
+  }))))
 }
 #[cold]
 async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
@@ -208,18 +265,19 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
   let mut core = StreamCore::from_owned(owned, 0, to, id_prefix);
   let (mut io, shell, mut attrs, head) = match outcome {
     AsyncRender::Head(state) => {
-      let AsyncHeadPayload { out, attrs, common: AsyncCommonPayload { mut hs, segs: hsegs, pend: hpend, blocked_slots: hblocked, slot_scanners: hscanners, has_island } } = *state;
+      let AsyncHeadPayload { out, attrs, common: AsyncCommonPayload { mut hs, segs: hsegs, pend: hpend, blocked_slots: hblocked, slot_scanners: hscanners, error_boundaries: hebs, has_island } } =
+        *state;
       let _ = hs.hoisted.finish(Some(&mut core.head_keys));
-      core.register_buffered_pending(hpend, true, &hblocked, hscanners);
+      core.register_buffered_pending(hpend, true, &hblocked, hscanners, hebs);
       let mut io = InOrderMode::from_blocking(HeadState::default(), has_island, segs_bytes(&hsegs));
       io.out = out;
       (io, hs.shell, attrs, Err(VecDeque::from(hsegs)))
     }
     AsyncRender::Body(state) => {
-      let AsyncCommonPayload { hs, segs, pend, blocked_slots: blocked, slot_scanners: scanners, has_island } = *state;
+      let AsyncCommonPayload { hs, segs, pend, blocked_slots: blocked, slot_scanners: scanners, error_boundaries: ebs, has_island } = *state;
       core.synthesize_links_with(Some(hs.hoisted.as_ref()));
       core.synthesize_links_from_segs(&segs, &[]);
-      core.register_buffered_pending(pend, false, &blocked, scanners);
+      core.register_buffered_pending(pend, false, &blocked, scanners, ebs);
       let mut io = InOrderMode::from_blocking(hs, has_island, segs_bytes(&segs));
       let (mut q, mut out) = (VecDeque::from(segs), String::new());
       io.drain_to_completion(&mut core, &mut q, &mut out, true, None).await?;

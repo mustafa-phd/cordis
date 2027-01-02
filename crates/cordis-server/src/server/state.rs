@@ -144,6 +144,8 @@ pub(super) struct ServerState {
   pub(super) bound_port: u16,
   pub(super) bound_addr: Option<SocketAddr>,
   pub(super) bound_unix_socket: Option<String>,
+  #[cfg(feature = "tls")]
+  pub(super) tls_reload: Option<crate::tls::TlsReloadHandle>,
   #[cfg(unix)]
   pub(super) unix_socket_cleanup: Mutex<Option<super::UnixSocketCleanup>>,
   pub(super) flags: ServerFlags,

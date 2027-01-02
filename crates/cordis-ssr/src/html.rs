@@ -108,6 +108,7 @@ pub enum Html {
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   SuspenseList(RevealOrder, Option<SuspenseListTail>, Vec<Html>),
+  ErrorBoundary(Box<Html>, Box<Html>),
   Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Postponed(Cow<'static, str>, Box<Html>, Option<Box<Html>>),
   DeferredData(Cow<'static, str>, BoxFuture<'static, Result<DeferredPayload, SsrError>>),
@@ -131,6 +132,10 @@ impl Html {
           stack.extend(std::mem::take(&mut i.slots).into_iter().map(|(_, h)| h));
         }
         Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) => stack.extend([std::mem::replace(fb.as_mut(), Html::Empty)].into_iter().chain(efb.take().map(|b| *b))),
+        Html::ErrorBoundary(fb, ch) => {
+          stack.push(std::mem::replace(fb.as_mut(), Html::Empty));
+          stack.push(std::mem::replace(ch.as_mut(), Html::Empty));
+        }
         Html::Blocking(efb, _) => stack.extend(efb.take().map(|b| *b)),
         _ => {}
       }
@@ -145,6 +150,7 @@ impl Drop for Html {
       Html::Island(i) if !matches!(i.child, Html::Empty) || i.fallback.is_some() => self.drop_iterative(),
       Html::ServerIsland(i) if !matches!(i.fallback, Html::Empty) || !i.slots.is_empty() => self.drop_iterative(),
       Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) if !matches!(**fb, Html::Empty) || efb.is_some() => self.drop_iterative(),
+      Html::ErrorBoundary(fb, ch) if !matches!(**fb, Html::Empty) || !matches!(**ch, Html::Empty) => self.drop_iterative(),
       Html::Blocking(Some(_), _) => self.drop_iterative(),
       _ => {}
     }
@@ -388,6 +394,15 @@ boundary_helpers!(suspense, try_suspense, try_suspense_with_fallback, loading: i
 /// containing [`suspense`] boundaries without blocking unrelated page sections.
 pub fn suspense_list(reveal_order: RevealOrder, tail: Option<SuspenseListTail>, items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
   Html::SuspenseList(reveal_order, tail, items.into_iter().map(Into::into).collect())
+}
+/// Isolates async rendering failures within `child` behind a single scoped `fallback` UI.
+///
+/// If any descendant boundary inside `child` fails (and is not handled by a leaf fallback in
+/// [`ErrorMode::Fallback`](crate::ErrorMode::Fallback)), the entire `ErrorBoundary` subtree is
+/// replaced once with `fallback` without aborting the surrounding page or repeating fallback
+/// markup on every failing leaf. [`SsrError::Aborted`] and [`SsrError::Limit`] still propagate.
+pub fn error_boundary(fallback: impl Into<Html>, child: impl Into<Html>) -> Html {
+  Html::ErrorBoundary(Box::new(fallback.into()), Box::new(child.into()))
 }
 boundary_helpers!(blocking, try_blocking, try_blocking_with_fallback, |efb, fut| Html::Blocking(efb.map(Box::new), fut));
 pub fn postpone(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>) -> Html {

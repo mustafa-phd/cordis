@@ -5,7 +5,7 @@ use super::{
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
   require_script_nonce, runtime_len, slot_index, slot_set, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
-  walk::{HeadState, OooWalk, SuspenseListGroup, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
+  walk::{ErrorBoundaryDef, HeadState, OooWalk, SuspenseListGroup, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_runtime_script, write_script, write_swap_rc_call, write_tpl_open,
 };
 use crate::{
@@ -219,45 +219,29 @@ impl SuspenseListCoord {
       (list.order, list.order == RevealOrder::Together && list.ready_count == list.slots.len())
     };
     match order {
-      RevealOrder::Forwards => loop {
-        let unlocked_id = {
-          let list = &mut self.lists[list_idx];
-          if list.frontier < list.slots.len() && list.ready[list.frontier] {
-            let id = list.slots[list.frontier];
-            list.frontier += 1;
-            Some(id)
-          } else {
-            if list.frontier == list.slots.len() {
-              list.completed = true;
-              list.slots = Vec::new();
-              list.ready = Vec::new();
-              self.active_lists -= 1;
+      RevealOrder::Forwards | RevealOrder::Backwards => {
+        let forwards = order == RevealOrder::Forwards;
+        loop {
+          let unlocked_id = {
+            let list = &mut self.lists[list_idx];
+            let next_idx = if forwards { (list.frontier < list.slots.len()).then_some(list.frontier) } else { list.frontier.checked_sub(1) };
+            if let Some(i) = next_idx.filter(|&i| list.ready[i]) {
+              list.frontier = if forwards { i + 1 } else { i };
+              Some(list.slots[i])
+            } else {
+              if next_idx.is_none() {
+                list.completed = true;
+                list.slots = Vec::new();
+                list.ready = Vec::new();
+                self.active_lists -= 1;
+              }
+              None
             }
-            None
-          }
-        };
-        let Some(id) = unlocked_id else { break };
-        self.unlock_slot(id, out);
-      },
-      RevealOrder::Backwards => loop {
-        let unlocked_id = {
-          let list = &mut self.lists[list_idx];
-          if list.frontier > 0 && list.ready[list.frontier - 1] {
-            list.frontier -= 1;
-            Some(list.slots[list.frontier])
-          } else {
-            if list.frontier == 0 {
-              list.completed = true;
-              list.slots = Vec::new();
-              list.ready = Vec::new();
-              self.active_lists -= 1;
-            }
-            None
-          }
-        };
-        let Some(id) = unlocked_id else { break };
-        self.unlock_slot(id, out);
-      },
+          };
+          let Some(id) = unlocked_id else { break };
+          self.unlock_slot(id, out);
+        }
+      }
       RevealOrder::Together if complete_together => {
         let slots = {
           let list = &mut self.lists[list_idx];
@@ -314,11 +298,20 @@ pub(super) struct OooMode {
   pub(super) tmpl_state: Option<Box<TemplateScanState>>,
   pub(super) tmpl_scratch: String,
 }
+#[derive(Default)]
+struct TemplateWalkState<'a> {
+  head: Option<&'a mut HeadState>,
+  pend: Option<&'a mut Pend>,
+  lists: Option<&'a mut Vec<SuspenseListGroup>>,
+  error_boundaries: Option<&'a mut Vec<ErrorBoundaryDef>>,
+  slot_ebs: Option<&'a mut Vec<(u64, u64)>>,
+  parent_eb: Option<u64>,
+}
+
 impl OooMode {
-  fn write_template<I: IntoIterator<Item = Html>>(
-    &mut self, write_open: impl FnOnce(&mut String), nodes: I, ctx: TemplateWriteCtx<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>, lists: Option<&mut Vec<SuspenseListGroup>>,
-  ) {
+  fn write_template<I: IntoIterator<Item = Html>>(&mut self, write_open: impl FnOnce(&mut String), nodes: I, ctx: TemplateWriteCtx<'_>, walk: TemplateWalkState<'_>) {
     let TemplateWriteCtx { out, has_island, nonce, require_nonce, id_prefix, budget } = ctx;
+    let TemplateWalkState { head, pend, lists, error_boundaries, slot_ebs, parent_eb } = walk;
     let state = self.tmpl_state.get_or_insert_with(Box::default);
     write_open(out);
     self.tmpl_scratch.clear();
@@ -328,7 +321,7 @@ impl OooMode {
       has_island,
       (nonce, require_nonce),
       budget,
-      &mut OooWalk { head, pend: p, lists, id_prefix, hoist_island_preload: false },
+      &mut OooWalk { head, pend, lists, error_boundaries, slot_ebs, eb_stack: parent_eb.into_iter().collect(), id_prefix, hoist_island_preload: false },
       WithTmpl(state, &mut self.tmpl_scratch),
     );
     if self.tmpl_scratch.capacity() > 8192 {
@@ -341,24 +334,37 @@ impl OooMode {
       self.tmpl_state = None;
     }
   }
-  fn write_slot(&mut self, core: &mut StreamCore, (id, init_has_island): (u64, bool), body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
+  fn write_slot(&mut self, core: &mut StreamCore, (id, init_has_island, parent_eb): (u64, bool, Option<u64>), body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
     let (body, is_head_slot) = core.filter_head_slot(id, body);
     let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), init_has_island);
     let mut new_lists = Vec::new();
+    let mut new_ebs = Vec::new();
+    let mut new_slot_ebs = Vec::new();
     let prefix = core.id_prefix.as_str();
     let nonce = core.opts.nonce.as_deref();
     let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce.is_none();
-    let lists_opt = p.is_some().then_some(&mut new_lists);
+    let has_pend = p.is_some();
     self.write_template(
       |o| write_tpl_open(o, "cordis-c-", prefix, id, Some("data-cordis-c"), "\">"),
       [body],
       TemplateWriteCtx { out, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget },
-      Some(&mut hs),
-      p.as_deref_mut(),
-      lists_opt,
+      TemplateWalkState {
+        head: Some(&mut hs),
+        pend: p.as_deref_mut(),
+        lists: has_pend.then_some(&mut new_lists),
+        error_boundaries: has_pend.then_some(&mut new_ebs),
+        slot_ebs: has_pend.then_some(&mut new_slot_ebs),
+        parent_eb,
+      },
     );
     if budget.err.is_some() {
       return;
+    }
+    if !new_ebs.is_empty() {
+      core.register_error_boundaries(new_ebs);
+    }
+    if !new_slot_ebs.is_empty() {
+      core.register_slot_ebs(new_slot_ebs);
     }
     if !new_lists.is_empty() {
       let base_id = core.base_id;
@@ -380,9 +386,7 @@ impl OooMode {
         |o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"),
         nodes,
         TemplateWriteCtx { out, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget },
-        None,
-        p.as_deref_mut(),
-        None,
+        TemplateWalkState { pend: p.as_deref_mut(), ..Default::default() },
       );
       if budget.err.is_some() {
         return;
@@ -416,7 +420,7 @@ impl OooMode {
       }
     }
     for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
-      self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, budget);
+      self.write_slot(core, (core.base_id + idx as u64, false, None), raw(FALLBACK), &mut chunk, None, budget);
       budget.check_err()?;
     }
     chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
@@ -451,13 +455,31 @@ impl OooMode {
     loop {
       let (id, res) = cur;
       let idx = slot_index(id, core.base_id)?;
-      if let Some(key) = slot_take(&mut core.defer_keys, idx) {
+      let parent_eb = core.slot_eb(id);
+      if core.is_eb_tripped(parent_eb) {
+        slot_take(&mut core.defer_keys, idx);
+        slot_take(&mut core.err_fbs, idx);
+        slot_take(&mut core.err_fb_islands, idx);
+        slot_take(&mut self.act, idx);
+      } else if let Some(key) = slot_take(&mut core.defer_keys, idx) {
         match res {
           Ok(PendingOutcome::Deferred(payload)) => {
             core.emit_deferred_script(&key, Ok(&payload), &mut chunk)?;
           }
           Ok(PendingOutcome::Slot(_)) => return Err(SsrError::Codec("unexpected slot outcome for deferred key".into())),
           Err(SsrError::Aborted) => return Err(SsrError::Aborted),
+          Err(e @ SsrError::Limit(_)) => return Err(e),
+          Err(e) if parent_eb.is_some() => {
+            if let Some(eb_id) = parent_eb
+              && let Some((tripped_id, grand_parent_eb, fb)) = core.trip_error_boundary(eb_id)
+            {
+              let _ = core.opts.notify_error_with_digest(&e);
+              self.write_slot(core, (tripped_id, false, grand_parent_eb), fb, &mut chunk, Some(&mut pend), &mut budget);
+              budget.check_err()?;
+              core.nid = pend.1;
+              core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
+            }
+          }
           Err(e) if core.opts.error_mode == ErrorMode::Strict => return self.abort_strict(core, e, chunk, &mut budget),
           Err(e) => {
             let err = core.resolve_deferred_error(&e);
@@ -476,9 +498,7 @@ impl OooMode {
               |o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"),
               nodes,
               TemplateWriteCtx { out: &mut chunk, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget: &mut budget },
-              None,
-              None,
-              None,
+              TemplateWalkState::default(),
             );
             budget.check_err()?;
             core.emit_swap_rc(&mut chunk, id)?;
@@ -494,48 +514,69 @@ impl OooMode {
         };
         let slot_fb = slot_take(&mut core.err_fbs, idx);
         let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && slot_res.is_err() && slot_fb.is_some();
-        let node = match resolve_boundary_outcome(slot_res, slot_fb, &core.opts) {
-          BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
-          BoundaryOutcome::Strict(e) => return self.abort_strict(core, e, chunk, &mut budget),
-          BoundaryOutcome::Node(n) => {
-            slot_take(&mut self.act, idx);
-            n
-          }
-        };
-        if let Some(coord) = self.list_coord.as_deref_mut() {
-          let mut ready = std::mem::take(&mut self.ready_slots_buf);
-          ready.clear();
-          match coord.resolve_slot(id, fb_island, node, &mut ready) {
-            Ok(()) => {
-              if coord.is_empty() {
-                self.list_coord = None;
-              }
-              for (sid, s_island, s_node) in ready.drain(..) {
-                self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
-                budget.check_err()?;
-              }
-              self.ready_slots_buf = ready;
-            }
-            Err((fb_island, node)) => {
-              self.ready_slots_buf = ready;
-              self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
-              budget.check_err()?;
-            }
+        if let Err(e) = &slot_res
+          && !matches!(e, SsrError::Aborted | SsrError::Limit(_))
+          && let Some(eb_id) = parent_eb
+          && (slot_fb.is_none() || core.opts.error_mode == ErrorMode::Strict)
+        {
+          slot_take(&mut self.act, idx);
+          if let Some((tripped_id, grand_parent_eb, fb)) = core.trip_error_boundary(eb_id) {
+            let _ = core.opts.notify_error_with_digest(e);
+            self.write_slot(core, (tripped_id, false, grand_parent_eb), fb, &mut chunk, Some(&mut pend), &mut budget);
+            budget.check_err()?;
+            core.nid = pend.1;
+            core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
           }
         } else {
-          self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
-          budget.check_err()?;
+          let node = match resolve_boundary_outcome(slot_res, slot_fb, &core.opts) {
+            BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
+            BoundaryOutcome::Strict(e) => return self.abort_strict(core, e, chunk, &mut budget),
+            BoundaryOutcome::Node(n) => {
+              slot_take(&mut self.act, idx);
+              n
+            }
+          };
+          if let Some(coord) = self.list_coord.as_deref_mut() {
+            let mut ready = std::mem::take(&mut self.ready_slots_buf);
+            ready.clear();
+            match coord.resolve_slot(id, fb_island, node, &mut ready) {
+              Ok(()) => {
+                if coord.is_empty() {
+                  self.list_coord = None;
+                }
+                for (sid, s_island, s_node) in ready.drain(..) {
+                  let s_eb = core.slot_eb(sid);
+                  if !core.is_eb_tripped(s_eb) {
+                    self.write_slot(core, (sid, s_island, s_eb), s_node, &mut chunk, Some(&mut pend), &mut budget);
+                    budget.check_err()?;
+                  }
+                }
+                self.ready_slots_buf = ready;
+              }
+              Err((fb_island, node)) => {
+                self.ready_slots_buf = ready;
+                self.write_slot(core, (id, fb_island, parent_eb), node, &mut chunk, Some(&mut pend), &mut budget);
+                budget.check_err()?;
+              }
+            }
+          } else {
+            self.write_slot(core, (id, fb_island, parent_eb), node, &mut chunk, Some(&mut pend), &mut budget);
+            budget.check_err()?;
+          }
+          core.nid = pend.1;
+          core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
         }
-        core.nid = pend.1;
-        core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
       }
       match core.inf.poll_next_item(cx) {
         Poll::Ready(Some(item)) => cur = item,
         Poll::Ready(None) => {
           if let Some(coord) = self.list_coord.take() {
             for (sid, s_island, s_node) in coord.drain_remaining() {
-              self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
-              budget.check_err()?;
+              let s_eb = core.slot_eb(sid);
+              if !core.is_eb_tripped(s_eb) {
+                self.write_slot(core, (sid, s_island, s_eb), s_node, &mut chunk, Some(&mut pend), &mut budget);
+                budget.check_err()?;
+              }
             }
           }
           core.nid = pend.1;
@@ -597,42 +638,65 @@ impl StreamEngine {
     }
   }
   fn init_ooo_core(html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
-    let (mut pend, mut lists, mut head_pend_start) = ((Vec::new(), core.base_id), Vec::new(), 0usize);
+    let (mut pend, mut lists, mut ebs, mut slot_ebs, mut head_pend_start) = ((Vec::new(), core.base_id), Vec::new(), Vec::new(), Vec::new(), 0usize);
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries).with_server_island_opts(&core.opts);
     let id_prefix = core.id_prefix.clone();
     let nonce_owned = validate_opt_nonce(core.opts.nonce.as_deref())?.map(str::to_owned);
     let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce_owned.is_none();
     let (opts_ref, emitted_links, link_headers, has_island, head_keys) = (&core.opts, &mut core.emitted_links, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
-    let mut walk_state = (&mut pend, &mut lists);
+    let mut walk_state = (&mut pend, &mut lists, &mut ebs, &mut slot_ebs);
     let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
       html,
       nonce_owned.as_deref(),
       (&mut budget, has_island, head_keys),
       &mut walk_state,
       (
-        |(pend, lists), html, hs, body, hi, n, b| {
+        |(pend, lists, ebs, slot_ebs), html, hs, body, hi, n, b| {
           walk_with_sink::<_, _, _, true>(
             [html],
             body,
             hi,
             (n, require_nonce),
             b,
-            &mut OooWalk { head: Some(hs), pend: Some(*pend), lists: Some(*lists), id_prefix: &id_prefix, hoist_island_preload: true },
+            &mut OooWalk {
+              head: Some(hs),
+              pend: Some(*pend),
+              lists: Some(*lists),
+              error_boundaries: Some(*ebs),
+              slot_ebs: Some(*slot_ebs),
+              eb_stack: Vec::new(),
+              id_prefix: &id_prefix,
+              hoist_island_preload: true,
+            },
             (),
           )
         },
-        |(pend, _), hoisted| {
+        |(pend, _, _, _), hoisted| {
           validate_bootstrap(opts_ref)?;
           StreamCore::synthesize_links_into(opts_ref, emitted_links, link_headers, Some(hoisted), true);
           head_pend_start = pend.0.len();
           Ok(())
         },
-        |(pend, _), hoisted, hh, hi, n, b| {
-          walk_with_sink::<_, _, _, true>(hoisted, hh, hi, (n, require_nonce), b, &mut OooWalk { head: None, pend: Some(*pend), lists: None, id_prefix: &id_prefix, hoist_island_preload: false }, ())
+        |(pend, _, _, _), hoisted, hh, hi, n, b| {
+          walk_with_sink::<_, _, _, true>(
+            hoisted,
+            hh,
+            hi,
+            (n, require_nonce),
+            b,
+            &mut OooWalk { head: None, pend: Some(*pend), lists: None, error_boundaries: None, slot_ebs: None, eb_stack: Vec::new(), id_prefix: &id_prefix, hoist_island_preload: false },
+            (),
+          )
         },
       ),
     )?;
     core.mark_head_slots(&pend.0[head_pend_start..]);
+    if !ebs.is_empty() {
+      core.register_error_boundaries(ebs);
+    }
+    if !slot_ebs.is_empty() {
+      core.register_slot_ebs(slot_ebs);
+    }
     let ((pending, nid), has_island) = (pend, core.island_emitted);
     core.nid = nid;
     if pending.is_empty() {

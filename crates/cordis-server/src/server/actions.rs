@@ -1,8 +1,9 @@
 use crate::http::cookie::CookieKeyRing;
-use crate::middleware::csrf::{CsrfConfig, validate_origin_and_fetch_site, verify_double_submit};
+use crate::middleware::csrf::{CsrfConfig, validate_origin_and_fetch_site_with, verify_double_submit};
 use crate::server::{HttpMiddleware, async_handler};
 use crate::{Request, Res, Response, ServerError};
-use cordis_ssr::{ActionError, ActionOutcome, ActionPayload, ActionRegistry, FormData, RenderOptions, SERVER_ACTION_ID_HEADER, is_valid_action_name};
+use cordis_ssr::{ActionError, ActionOutcome, ActionPayload, ActionRegistry, DEFAULT_MAX_FORM_FIELDS, FormData, RenderOptions, SERVER_ACTION_ID_HEADER, SsrHeaderSink, is_valid_action_name};
+use serde::Serialize;
 use std::sync::Arc;
 
 /// Configuration options for [`server_action_handler_with_options`].
@@ -15,13 +16,15 @@ pub struct ServerActionOptions {
   /// Whether to enforce CSRF (Origin/Sec-Fetch-Site + double-submit token) on Server Action requests.
   /// Defaults to `true`.
   pub check_csrf: bool,
+  /// Whether to allow `text/plain` request bodies (defaults to `false` to block CORS-simple CSRF).
+  pub allow_text_plain: bool,
   /// Optional base [`RenderOptions`] used when rendering `ActionOutcome::Html`.
   pub render_options: Option<RenderOptions>,
 }
 
 impl Default for ServerActionOptions {
   fn default() -> Self {
-    Self { csrf: CsrfConfig::default(), csrf_keys: None, check_csrf: true, render_options: None }
+    Self { csrf: CsrfConfig::default(), csrf_keys: None, check_csrf: true, allow_text_plain: false, render_options: None }
   }
 }
 
@@ -45,6 +48,11 @@ impl ServerActionOptions {
     self
   }
 
+  pub fn with_allow_text_plain(mut self, allow: bool) -> Self {
+    self.allow_text_plain = allow;
+    self
+  }
+
   pub fn with_trusted_origin(mut self, origin: impl Into<String>) -> Self {
     self.csrf.trusted_origins.push(origin.into());
     self
@@ -53,6 +61,23 @@ impl ServerActionOptions {
   pub fn with_render_options(mut self, opts: RenderOptions) -> Self {
     self.render_options = Some(opts);
     self
+  }
+}
+
+struct ResponseMetaSink<'a>(&'a Response);
+
+impl SsrHeaderSink for ResponseMetaSink<'_> {
+  fn set_status(&mut self, status: u16) {
+    self.0.status(status);
+  }
+  fn has_header(&self, name: &str) -> bool {
+    self.0.has_header(name)
+  }
+  fn set_header(&mut self, name: &str, value: &str) {
+    self.0.set_header(name, value);
+  }
+  fn append_header(&mut self, name: &str, value: &str) {
+    self.0.append_header(name, value);
   }
 }
 
@@ -73,85 +98,83 @@ fn wants_json_response(req: &Request) -> bool {
   false
 }
 
-fn push_json_escaped(out: &mut String, s: &str) {
-  out.push('"');
-  for ch in s.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if (c as u32) < 0x20 => {
-        use std::fmt::Write as _;
-        let _ = write!(out, "\\u{:04x}", c as u32);
-      }
-      c => out.push(c),
-    }
-  }
-  out.push('"');
+#[derive(Serialize)]
+struct ActionErrorField<'a> {
+  field: &'a str,
+  message: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActionErrorBody<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  code: Option<&'a str>,
+  message: &'a str,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  fields: Vec<ActionErrorField<'a>>,
+}
+
+#[derive(Serialize)]
+struct ActionErrorEnvelope<'a> {
+  ok: bool,
+  error: ActionErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ActionRedirectEnvelope<'a> {
+  ok: bool,
+  redirect: &'a str,
+  status: u16,
 }
 
 fn format_action_error_json(err: &ActionError) -> String {
-  let mut out = String::with_capacity(64 + err.message.len());
-  out.push_str("{\"ok\":false,\"error\":{");
-  if let Some(ref code) = err.code {
-    out.push_str("\"code\":");
-    push_json_escaped(&mut out, code);
-    out.push(',');
-  }
-  out.push_str("\"message\":");
-  push_json_escaped(&mut out, &err.message);
-  if !err.fields.is_empty() {
-    out.push_str(",\"fields\":[");
-    for (i, (k, v)) in err.fields.iter().enumerate() {
-      if i > 0 {
-        out.push(',');
-      }
-      out.push_str("{\"field\":");
-      push_json_escaped(&mut out, k);
-      out.push_str(",\"message\":");
-      push_json_escaped(&mut out, v);
-      out.push('}');
-    }
-    out.push(']');
-  }
-  out.push_str("}}");
-  out
+  let envelope = ActionErrorEnvelope {
+    ok: false,
+    error: ActionErrorBody { code: err.code.as_deref(), message: &err.message, fields: err.fields.iter().map(|(k, v)| ActionErrorField { field: k, message: v }).collect() },
+  };
+  serde_json::to_string(&envelope).unwrap_or_else(|_| "{\"ok\":false,\"error\":{\"message\":\"Internal Server Error\"}}".into())
 }
 
 fn format_redirect_json(location: &str, status: u16) -> String {
-  let mut out = String::with_capacity(48 + location.len());
-  out.push_str("{\"ok\":true,\"redirect\":");
-  push_json_escaped(&mut out, location);
-  out.push_str(",\"status\":");
-  out.push_str(&status.to_string());
-  out.push('}');
-  out
+  let envelope = ActionRedirectEnvelope { ok: true, redirect: location, status };
+  serde_json::to_string(&envelope).unwrap_or_else(|_| "{\"ok\":true,\"redirect\":\"/\",\"status\":303}".into())
 }
 
-async fn validate_action_csrf(req: &Request, options: &ServerActionOptions, form_data: Option<&FormData>) -> Res<()> {
+/// Validates CSRF checks that do not require buffering the request body.
+/// Returns `Ok(Some(cookie_val))` when a form-encoded body fallback token check is still needed.
+fn validate_action_csrf_pre_body(req: &Request, options: &ServerActionOptions, is_form: bool) -> Res<Option<String>> {
   if !options.check_csrf {
-    return Ok(());
+    return Ok(None);
   }
   if options.csrf.check_fetch_metadata {
-    validate_origin_and_fetch_site(req, &options.csrf.trusted_origins)?;
+    validate_origin_and_fetch_site_with(req, &options.csrf.trusted_origins, false, !options.csrf.require_token)?;
   }
   if options.csrf.require_token {
-    let Some(cookie_val) = req.cookie(&options.csrf.cookie_name).map(str::to_owned) else {
+    let Some(cookie_val) = req.cookie(&options.csrf.cookie_name) else {
       return Err(ServerError::forbidden("missing CSRF token cookie").with_code("CSRF_FORBIDDEN"));
     };
-    let submitted = req
-      .header(&options.csrf.header_name)
-      .map(|v| v.trim().to_owned())
-      .filter(|s| !s.is_empty())
-      .or_else(|| if options.csrf.form_field.is_empty() { None } else { form_data.and_then(|f| f.get(&options.csrf.form_field)).map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()) });
-    let Some(submitted) = submitted else {
-      return Err(ServerError::forbidden("missing CSRF token").with_code("CSRF_FORBIDDEN"));
-    };
-    let active_keys = options.csrf_keys.clone().or_else(|| req.state::<CookieKeyRing>());
-    ensure!(verify_double_submit(&cookie_val, &submitted, active_keys.as_deref()), ServerError::forbidden("invalid CSRF token").with_code("CSRF_FORBIDDEN"));
+    if let Some(hdr) = req.header(&options.csrf.header_name) {
+      let submitted = hdr.trim();
+      if !submitted.is_empty() {
+        let active_keys = options.csrf_keys.clone().or_else(|| req.state::<CookieKeyRing>());
+        ensure!(verify_double_submit(cookie_val, submitted, active_keys.as_deref()), ServerError::forbidden("invalid CSRF token").with_code("CSRF_FORBIDDEN"));
+        return Ok(None);
+      }
+    }
+    if is_form && !options.csrf.form_field.is_empty() {
+      return Ok(Some(cookie_val.to_owned()));
+    }
+    return Err(ServerError::forbidden("missing CSRF token").with_code("CSRF_FORBIDDEN"));
   }
+  Ok(None)
+}
+
+fn validate_action_csrf_form_token(req: &Request, options: &ServerActionOptions, cookie_val: &str, form_data: &FormData) -> Res<()> {
+  let submitted = form_data.get(&options.csrf.form_field).map(str::trim).filter(|s| !s.is_empty());
+  let Some(submitted) = submitted else {
+    return Err(ServerError::forbidden("missing CSRF token").with_code("CSRF_FORBIDDEN"));
+  };
+  let active_keys = options.csrf_keys.clone().or_else(|| req.state::<CookieKeyRing>());
+  ensure!(verify_double_submit(cookie_val, submitted, active_keys.as_deref()), ServerError::forbidden("invalid CSRF token").with_code("CSRF_FORBIDDEN"));
   Ok(())
 }
 
@@ -193,13 +216,36 @@ pub fn server_action_handler_with_options(registry: ActionRegistry, options: Ser
       }
       let json_mode = wants_json_response(&req);
       let media_type = req.header("content-type").and_then(|ct| ct.split(';').next().map(|m| m.trim().to_ascii_lowercase()));
-      let body = req.bytes().await?;
-      if body.len() > registry.max_body_bytes() {
-        return Err(ServerError::payload_too_large("Payload Too Large"));
+      if !options.allow_text_plain && media_type.as_deref() == Some("text/plain") {
+        return Err(ServerError::unsupported_media_type("Unsupported Media Type").with_code("UNSUPPORTED_MEDIA_TYPE"));
+      }
+      let max_body_bytes = registry.max_body_bytes();
+      if let Some(cl) = req.header("content-length").and_then(|v| v.trim().parse::<usize>().ok())
+        && cl > max_body_bytes
+      {
+        return Err(ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE"));
       }
       let is_form = media_type.as_deref() == Some("application/x-www-form-urlencoded");
-      let parsed_form = is_form.then(|| FormData::parse(&body));
-      validate_action_csrf(&req, &options, parsed_form.as_ref()).await?;
+      let deferred_form_cookie = validate_action_csrf_pre_body(&req, &options, is_form)?;
+
+      let body = req.bytes().await?;
+      if body.len() > max_body_bytes {
+        return Err(ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE"));
+      }
+      let parsed_form = if is_form {
+        match FormData::try_parse(&body, DEFAULT_MAX_FORM_FIELDS) {
+          Ok(f) => Some(f),
+          Err(err) => {
+            write_action_error(&res, &err, json_mode);
+            return Ok(());
+          }
+        }
+      } else {
+        None
+      };
+      if let (Some(cookie_val), Some(form_data)) = (deferred_form_cookie.as_deref(), parsed_form.as_ref()) {
+        validate_action_csrf_form_token(&req, &options, cookie_val, form_data)?;
+      }
 
       let payload = match media_type.as_deref() {
         Some("application/x-www-form-urlencoded") => ActionPayload::Form(parsed_form.unwrap_or_default()),
@@ -215,13 +261,15 @@ pub fn server_action_handler_with_options(registry: ActionRegistry, options: Ser
           }
           match action_res.outcome {
             ActionOutcome::Redirect { location, status } => {
+              action_res.meta.apply_to(&mut ResponseMetaSink(&res));
+              let effective_status = action_res.status.unwrap_or(status);
               if json_mode {
                 res.status(200);
                 res.set_header("content-type", "application/json; charset=utf-8");
                 res.set_header("x-cordis-action-redirect", location.as_str());
-                res.bytes(format_redirect_json(&location, status).into_bytes());
+                res.bytes(format_redirect_json(&location, effective_status).into_bytes());
               } else {
-                res.status(action_res.status.unwrap_or(status));
+                res.status(effective_status);
                 res.set_header("location", location);
                 res.bytes(Vec::new());
               }
@@ -237,11 +285,15 @@ pub fn server_action_handler_with_options(registry: ActionRegistry, options: Ser
               res.set_html_stream_with_options(html, opts);
             }
             ActionOutcome::Data(bytes) => {
+              action_res.meta.apply_to(&mut ResponseMetaSink(&res));
               res.status(action_res.status.unwrap_or(200));
-              res.set_header("content-type", "application/json; charset=utf-8");
+              if !res.has_header("content-type") {
+                res.set_header("content-type", "application/json; charset=utf-8");
+              }
               res.bytes(bytes);
             }
             ActionOutcome::Empty => {
+              action_res.meta.apply_to(&mut ResponseMetaSink(&res));
               if json_mode {
                 res.status(action_res.status.unwrap_or(200));
                 res.set_header("content-type", "application/json; charset=utf-8");

@@ -208,3 +208,101 @@ async fn suspense_list_large_reverse_resolution_preserves_exact_forwards_order()
     prev_pos = pos;
   }
 }
+
+#[tokio::test]
+async fn action_form_data_cap_redirect_hardening_dynamic_limits_and_opaque_decode_errors() {
+  use cordis_ssr::DEFAULT_MAX_FORM_FIELDS;
+
+  // 1. FormData::try_parse enforces field-count cap; FormData::parse caps and uses indexed O(1) lookup (>8 fields).
+  let over_cap_body = (0..=DEFAULT_MAX_FORM_FIELDS).map(|i| format!("k{i}=v{i}")).collect::<Vec<_>>().join("&");
+  let cap_err = FormData::try_parse(over_cap_body.as_bytes(), DEFAULT_MAX_FORM_FIELDS).unwrap_err();
+  assert_eq!(cap_err.status, 400);
+  assert_eq!(cap_err.code.as_deref(), Some("BAD_REQUEST"));
+  assert!(cap_err.message.contains("too many form fields"));
+
+  let capped = FormData::parse(over_cap_body.as_bytes());
+  assert_eq!(capped.len(), DEFAULT_MAX_FORM_FIELDS);
+  assert_eq!(capped.get("k0"), Some("v0"));
+  assert_eq!(capped.get(&format!("k{}", DEFAULT_MAX_FORM_FIELDS - 1)), Some(format!("v{}", DEFAULT_MAX_FORM_FIELDS - 1).as_str()));
+  assert_eq!(capped.get(&format!("k{DEFAULT_MAX_FORM_FIELDS}")), None);
+
+  let dup_body = (0..20).map(|i| format!("f{i}=val{i}")).chain(["f3=second".to_owned()]).collect::<Vec<_>>().join("&");
+  let form = FormData::try_parse(dup_body.as_bytes(), DEFAULT_MAX_FORM_FIELDS).unwrap();
+  assert_eq!(form.get("f3"), Some("val3"));
+  assert_eq!(form.get_all("f3").collect::<Vec<_>>(), vec!["val3", "second"]);
+  assert_eq!(form.get("f19"), Some("val19"));
+  assert_eq!(form.get("missing"), None);
+  assert!(form.byte_len() > 0);
+
+  // 2. ActionOutcome::redirect_with_status rejects unsafe schemes, protocol-relative, backslash, and CRLF locations.
+  for bad_loc in ["javascript:alert(1)", "data:text/html,<h1>x</h1>", "vbscript:msgbox(1)", "//evil.example/steal", "/\\evil.example", "/ok\r\nX-Inject: 1"] {
+    let err = match ActionOutcome::redirect_with_status(307, bad_loc) {
+      Err(e) => e,
+      Ok(_) => panic!("unsafe redirect {bad_loc:?} must be rejected"),
+    };
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code.as_deref(), Some("BAD_REQUEST"));
+    assert!(err.message.contains("redirect"));
+  }
+  for safe_loc in ["/dashboard?tab=1", "https://example.com/callback"] {
+    match ActionOutcome::redirect_with_status(302, safe_loc) {
+      Ok(ActionOutcome::Redirect { location, status }) => {
+        assert_eq!(location, safe_loc);
+        assert_eq!(status, 302);
+      }
+      _ => panic!("expected Ok(ActionOutcome::Redirect) for {safe_loc}"),
+    }
+  }
+
+  // 3. ActionRegistry::dispatch enforces max_body_bytes dynamically on Form, JSON, and Postcard
+  //    (even when with_max_body_bytes is called AFTER register_postcard).
+  #[derive(serde::Serialize, serde::Deserialize)]
+  struct Payload {
+    msg: String,
+  }
+
+  let reg = ActionRegistry::new()
+    .register_form("form_act", |f| async move { Ok(ActionResponse::data(f.get("a").unwrap_or("").as_bytes().to_vec())) })
+    .unwrap()
+    .register_json::<Payload, _, _, _>("json_act", |p| async move { Ok(ActionResponse::data(p.msg.into_bytes())) })
+    .unwrap()
+    .register_postcard::<Payload, _, _, _>("pc_act", |p| async move { Ok(ActionResponse::data(p.msg.into_bytes())) })
+    .unwrap()
+    .with_max_body_bytes(32);
+
+  let big_form = FormData::parse(format!("a={}", "x".repeat(64)).as_bytes());
+  let Err(err_form) = reg.dispatch("form_act", ActionPayload::Form(big_form)).await else {
+    panic!("expected form 413");
+  };
+  assert_eq!((err_form.status, err_form.code.as_deref()), (413, Some("PAYLOAD_TOO_LARGE")));
+
+  let big_json = format!(r#"{{"msg":"{}"}}"#, "y".repeat(64));
+  let Err(err_json) = reg.dispatch("json_act", ActionPayload::Json(big_json.as_bytes())).await else {
+    panic!("expected json 413");
+  };
+  assert_eq!((err_json.status, err_json.code.as_deref()), (413, Some("PAYLOAD_TOO_LARGE")));
+
+  let big_pc = postcard::to_allocvec(&Payload { msg: "z".repeat(64) }).unwrap();
+  let Err(err_pc) = reg.dispatch("pc_act", ActionPayload::Postcard(&big_pc)).await else {
+    panic!("expected postcard 413");
+  };
+  assert_eq!((err_pc.status, err_pc.code.as_deref()), (413, Some("PAYLOAD_TOO_LARGE")));
+
+  // Small valid payloads still succeed.
+  let small_pc = postcard::to_allocvec(&Payload { msg: "ok".into() }).unwrap();
+  assert!(reg.dispatch("json_act", ActionPayload::Json(br#"{"msg":"ok"}"#)).await.is_ok());
+  assert!(reg.dispatch("pc_act", ActionPayload::Postcard(&small_pc)).await.is_ok());
+
+  // 4. Decode errors are opaque and do not leak internal serde_json/postcard parser details.
+  let Err(bad_json) = reg.dispatch("json_act", ActionPayload::Json(b"{not-valid")).await else {
+    panic!("expected invalid json 400");
+  };
+  assert_eq!(bad_json.status, 400);
+  assert_eq!(bad_json.message, "invalid JSON action payload");
+
+  let Err(bad_pc) = reg.dispatch("pc_act", ActionPayload::Postcard(&[0xff, 0xff, 0xff])).await else {
+    panic!("expected invalid postcard 400");
+  };
+  assert_eq!(bad_pc.status, 400);
+  assert_eq!(bad_pc.message, "invalid postcard action payload");
+}

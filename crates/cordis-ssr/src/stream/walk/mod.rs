@@ -2,7 +2,7 @@ mod emit;
 mod modes;
 
 pub(super) use emit::{alloc_slot_id, deferred_entry_bytes, emit_slot_marker, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged, write_one_elem_attr};
-pub(super) use modes::{BufferedWalk, OooWalk, SuspenseListGroup, TmplSink, WalkMode, WithTmpl};
+pub(super) use modes::{BufferedWalk, ErrorBoundaryDef, OooWalk, SuspenseListGroup, TmplSink, WalkMode, WithTmpl};
 
 use super::{AttrCollector, REC_WALK_DEPTH, limit_err};
 use crate::{
@@ -49,6 +49,7 @@ enum Frame {
   Node(Html),
   Close(&'static str, TagFlags, bool),
   EndSlot(u64),
+  EndErrorBoundary(u64, bool),
   SetHideFallback(bool),
   EndSuspenseList(RevealOrder, usize, bool),
 }
@@ -59,6 +60,8 @@ pub(super) enum Seg {
   HeadTag(&'static str, Vec<Html>),
   RootAttrs(bool, Attrs),
   Slot(u64),
+  ErrorBoundaryStart(u64),
+  ErrorBoundaryEnd(u64),
   DeferredData(Cow<'static, str>, Result<DeferredPayload, super::DeferredErrPayload>),
   CloseHeadTemplate(u64),
 }
@@ -228,6 +231,18 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           o.push_str("-->");
         });
         self.mode.on_end_slot(id, self.out.len());
+      }
+      Frame::EndErrorBoundary(id, emit_slot) => {
+        if emit_slot {
+          let prefix = self.mode.id_prefix();
+          self.tmpl.emit_ok(self.out, None, false, |o| {
+            o.reserve(36 + prefix.len());
+            o.extend(["<!--/cordis-s-", prefix]);
+            push_u64(o, id);
+            o.push_str("-->");
+          });
+        }
+        self.mode.on_error_boundary_end(id, self.out, self.budget);
       }
       Frame::Node(node) => self.walk_node(node, 0),
       Frame::SetHideFallback(hide) => self.hide_suspense_fallback = hide,
@@ -630,6 +645,19 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         self.hide_suspense_fallback = prev_hide;
         self.mode.record_suspense_list(order, pend_start);
       }
+      Html::ErrorBoundary(fb, ch) => {
+        let (fb, ch) = (std::mem::replace(fb.as_mut(), Html::Empty), std::mem::replace(ch.as_mut(), Html::Empty));
+        if !contains_async(&ch) {
+          self.walk_child(ch, depth);
+          return;
+        }
+        self.sync_raw_ctx(track_ctx);
+        if let Some((eb_id, emit_slot)) = self.mode.on_error_boundary_start(fb, self.out, &mut self.tmpl, self.budget, track_ctx) {
+          self.walk_single_scoped(Some(ch), depth, Some(Frame::EndErrorBoundary(eb_id, emit_slot)));
+        } else {
+          self.walk_child(ch, depth);
+        }
+      }
       Html::Postponed(key, fb, e) => {
         let (key, fb, e) = (std::mem::take(key), std::mem::replace(fb.as_mut(), Html::Empty), e.take());
         if let Some((fb_node, slot_id)) = self.mode.on_postponed(key, fb, e, self.out, &mut self.tmpl, self.budget) {
@@ -712,6 +740,33 @@ fn contains_suspense(root: &Html) -> bool {
     match node {
       Html::Suspense(..) => return true,
       Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) | Html::SuspenseList(_, _, ch) => stack.extend(ch.iter()),
+      Html::ErrorBoundary(_, ch) => stack.push(ch),
+      Html::Island(i) => {
+        if matches!(i.directive, Some(ClientDirective::Only(_))) {
+          if let Some(fb) = i.fallback.as_ref() {
+            stack.push(fb);
+          }
+        } else {
+          stack.push(&i.child);
+        }
+      }
+      Html::ServerIsland(i) => {
+        stack.push(&i.fallback);
+        stack.extend(i.slots.iter().map(|(_, h)| h));
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn contains_async(root: &Html) -> bool {
+  let mut stack = vec![root];
+  while let Some(node) = stack.pop() {
+    match node {
+      Html::Suspense(..) | Html::Blocking(..) | Html::DeferredData(..) => return true,
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) | Html::SuspenseList(_, _, ch) => stack.extend(ch.iter()),
+      Html::ErrorBoundary(_, ch) => stack.push(ch),
       Html::Island(i) => {
         if matches!(i.directive, Some(ClientDirective::Only(_))) {
           if let Some(fb) = i.fallback.as_ref() {

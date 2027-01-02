@@ -19,7 +19,7 @@ pub use unix_socket::{BoundUnixSocket, UnixSocketCleanup, bind_unix_listener, re
 use crate::runtime::request::{AppStateMap, Request, RoutePath};
 use crate::runtime::response::{HttpResponseData, Response, ResponseInfo, ResponseRef};
 #[cfg(feature = "tls")]
-use crate::tls::build_ntex_tls_server_config;
+use crate::tls::{TlsReloadHandle, build_ntex_tls_server_config_with_reload};
 use crate::{
   extract::{Handler, MiddlewareHandler},
   protocol::*,
@@ -108,36 +108,16 @@ pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync
 }
 
 #[cfg(feature = "ssr")]
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-  let origin = origin.trim();
-  let host = host.trim();
-  if host.is_empty() || host.bytes().any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')) {
-    return false;
-  }
-  let (default_port, auth) = if origin.as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
-    (":443", &origin[8..])
-  } else if origin.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
-    (":80", &origin[7..])
-  } else {
-    return false;
-  };
-  if auth.is_empty() || auth.bytes().any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')) {
-    return false;
-  }
-  auth.strip_suffix(default_port).unwrap_or(auth).eq_ignore_ascii_case(host.strip_suffix(default_port).unwrap_or(host))
-}
-
-#[cfg(feature = "ssr")]
 fn validate_server_island_same_origin(req: &Request) -> Res {
   if let Some(sfs) = req.header("sec-fetch-site") {
     let sfs = sfs.trim();
     ensure!(sfs.eq_ignore_ascii_case("same-origin") || sfs.eq_ignore_ascii_case("none"), ServerError::forbidden("Forbidden"));
   }
   if let Some(origin) = req.header("origin") {
-    let Some(host) = req.header("host") else {
+    let Some(host) = req.host() else {
       return Err(ServerError::forbidden("Forbidden"));
     };
-    ensure!(origin_matches_host(&origin, &host), ServerError::forbidden("Forbidden"));
+    ensure!(crate::middleware::csrf::origin_matches_scheme_and_host(&origin, req.scheme(), host), ServerError::forbidden("Forbidden"));
   }
   Ok(())
 }
@@ -376,7 +356,8 @@ impl Service for Server {
 
 impl Server {
   fn build_state(
-    ctx: &Context, config: ServerConfig, bound_port: u16, bound_addr: Option<SocketAddr>, bound_unix_socket: Option<String>, #[cfg(unix)] unix_socket_cleanup: Option<UnixSocketCleanup>,
+    ctx: &Context, config: ServerConfig, bound_port: u16, bound_addr: Option<SocketAddr>, bound_unix_socket: Option<String>, #[cfg(feature = "tls")] tls_reload: Option<TlsReloadHandle>,
+    #[cfg(unix)] unix_socket_cleanup: Option<UnixSocketCleanup>,
   ) -> Self {
     let request_id_header = config.request_id_header.as_deref().filter(|k| cordis_http::is_valid_http_token(k)).and_then(|k| HeaderName::from_bytes(k.as_bytes()).ok());
     let security_headers = if config.security_headers.enabled {
@@ -410,6 +391,8 @@ impl Server {
       bound_port,
       bound_addr,
       bound_unix_socket,
+      #[cfg(feature = "tls")]
+      tls_reload,
       #[cfg(unix)]
       unix_socket_cleanup: Mutex::new(unix_socket_cleanup),
       flags: ServerFlags::default(),
@@ -446,13 +429,17 @@ impl Server {
     listener: ntex::ServerListener,
   ) -> Res<Self> {
     #[cfg(feature = "tls")]
-    let tls = cfg.tls.as_ref().map(build_ntex_tls_server_config).transpose()?;
+    let (tls, tls_reload) = match cfg.tls.as_ref().map(build_ntex_tls_server_config_with_reload).transpose()? {
+      Some((tc, handle)) => (Some(tc), Some(handle)),
+      None => (None, None),
+    };
     #[cfg(not(feature = "tls"))]
     ensure!(cfg.tls.is_none(), ServerError::internal("TLS support requires the `tls` feature"));
     let workers = cfg.workers.unwrap_or(1).max(1);
     let thread_name = if bound_unix_socket.is_some() { "cordis-server-unix".to_owned() } else { format!("cordis-server-{port}") };
     let server = Self::build_state(
-      ctx, cfg, port, bound_addr, bound_unix_socket, #[cfg(unix)]
+      ctx, cfg, port, bound_addr, bound_unix_socket, #[cfg(feature = "tls")]
+      tls_reload, #[cfg(unix)]
       unix_socket_cleanup,
     );
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
@@ -578,7 +565,8 @@ impl Server {
   pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     let p = cfg.port;
     let server = Self::build_state(
-      ctx, cfg, p, None, None, #[cfg(unix)]
+      ctx, cfg, p, None, None, #[cfg(feature = "tls")]
+      None, #[cfg(unix)]
       None,
     );
     server.register_in_ctx(ctx)?;
@@ -595,6 +583,13 @@ impl Server {
 
   pub fn unix_socket(&self) -> Option<&str> {
     self.state.bound_unix_socket.as_deref()
+  }
+
+  /// Returns a handle for zero-downtime TLS certificate hot-reloading and SNI updates
+  /// if this server was started with TLS enabled.
+  #[cfg(feature = "tls")]
+  pub fn tls_reload_handle(&self) -> Option<TlsReloadHandle> {
+    self.state.tls_reload.clone()
   }
 
   #[cfg(feature = "compression")]

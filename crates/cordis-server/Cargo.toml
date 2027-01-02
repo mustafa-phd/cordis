@@ -14,8 +14,8 @@ static-files = ["dep:cordis-fs"]
 cors = []
 acl = []
 rate-limit = ["forwarded"]
-ssr = ["dep:cordis-ssr", "cordis-ssr/runtime"]
-tls = ["ntex/rustls", "cordis-http/tls"]
+ssr = ["dep:cordis-ssr", "cordis-ssr/runtime", "dep:serde_json"]
+tls = ["ntex/rustls", "cordis-http/tls", "dep:rustls"]
 compression = ["cordis-http/compression"]
 json = ["dep:serde_json", "cordis-ssr?/json"]
 
@@ -41,6 +41,7 @@ zeroize = { workspace = true }
 cordis-fs = { path = "../cordis-fs", optional = true }
 getrandom = { workspace = true }
 ntex = { workspace = true, features = ["tokio"] }
+rustls = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]

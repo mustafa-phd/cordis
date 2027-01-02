@@ -3,7 +3,7 @@ use crate::{
   fragment::decode_postcard,
   html::{Html, h},
   http::{is_same_origin_path, is_valid_http_field_value},
-  response::{NoncePolicy, ResponseMeta},
+  response::{NoncePolicy, ResponseMeta, is_safe_redirect_location},
 };
 use cordis_integrity::FxHashMap;
 use futures_util::future::BoxFuture;
@@ -14,10 +14,13 @@ use std::{fmt, future::Future, prelude::v1::*, sync::Arc};
 pub const DEFAULT_SERVER_ACTION_BASE_PATH: &str = "/_actions";
 /// Default maximum request body size accepted by an [`ActionRegistry`] (256 KiB).
 pub const DEFAULT_MAX_ACTION_BODY_BYTES: usize = 256 * 1024;
+/// Default maximum number of form fields parsed by [`FormData`].
+pub const DEFAULT_MAX_FORM_FIELDS: usize = 1024;
 /// Standard HTTP request header signaling an enhanced (fetch/JSON) Server Action invocation.
 pub const SERVER_ACTION_ID_HEADER: &str = "x-cordis-action";
 
 const MAX_ACTION_NAME_LEN: usize = 128;
+const FORM_INDEX_THRESHOLD: usize = 8;
 
 /// Returns `true` if `name` is a valid Server Action identifier (`1..=128` ASCII `[A-Za-z0-9._-]`,
 /// no leading `.`, no `..`).
@@ -60,14 +63,63 @@ pub fn action_form_at(base_path: &str, name: &str, csrf_token: Option<(&str, &st
 }
 
 /// Parsed `application/x-www-form-urlencoded` form fields.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct FormData {
   fields: Vec<(String, String)>,
+  index: Option<FxHashMap<String, Vec<usize>>>,
+  raw_bytes: usize,
 }
 
+impl PartialEq for FormData {
+  fn eq(&self, other: &Self) -> bool {
+    self.fields == other.fields
+  }
+}
+
+impl Eq for FormData {}
+
 impl FormData {
-  /// Parses an `application/x-www-form-urlencoded` byte slice.
+  fn build_index(fields: &[(String, String)]) -> Option<FxHashMap<String, Vec<usize>>> {
+    if fields.len() <= FORM_INDEX_THRESHOLD {
+      return None;
+    }
+    let mut index: FxHashMap<String, Vec<usize>> = FxHashMap::with_capacity_and_hasher(fields.len(), Default::default());
+    for (i, (k, _)) in fields.iter().enumerate() {
+      index.entry(k.clone()).or_default().push(i);
+    }
+    Some(index)
+  }
+
+  /// Parses an `application/x-www-form-urlencoded` byte slice, capping at [`DEFAULT_MAX_FORM_FIELDS`].
   pub fn parse(bytes: &[u8]) -> Self {
+    Self::parse_capped(bytes, DEFAULT_MAX_FORM_FIELDS)
+  }
+
+  /// Parses an `application/x-www-form-urlencoded` byte slice, returning an error if the number of
+  /// fields exceeds `max_fields`.
+  pub fn try_parse(bytes: &[u8], max_fields: usize) -> Result<Self, ActionError> {
+    if bytes.is_empty() {
+      return Ok(Self::default());
+    }
+    let mut fields = Vec::new();
+    for pair in bytes.split(|&b| b == b'&') {
+      if pair.is_empty() {
+        continue;
+      }
+      if fields.len() >= max_fields {
+        return Err(ActionError::bad_request("too many form fields"));
+      }
+      let (k, v) = match pair.iter().position(|&b| b == b'=') {
+        Some(pos) => (&pair[..pos], &pair[pos + 1..]),
+        None => (pair, &[][..]),
+      };
+      fields.push((decode_form_component(k), decode_form_component(v)));
+    }
+    let index = Self::build_index(&fields);
+    Ok(Self { fields, index, raw_bytes: bytes.len() })
+  }
+
+  fn parse_capped(bytes: &[u8], max_fields: usize) -> Self {
     if bytes.is_empty() {
       return Self::default();
     }
@@ -76,29 +128,62 @@ impl FormData {
       if pair.is_empty() {
         continue;
       }
+      if fields.len() >= max_fields {
+        break;
+      }
       let (k, v) = match pair.iter().position(|&b| b == b'=') {
         Some(pos) => (&pair[..pos], &pair[pos + 1..]),
         None => (pair, &[][..]),
       };
       fields.push((decode_form_component(k), decode_form_component(v)));
     }
-    Self { fields }
+    let index = Self::build_index(&fields);
+    Self { fields, index, raw_bytes: bytes.len() }
   }
 
   /// Creates [`FormData`] from an existing list of key-value pairs.
   pub fn from_pairs(fields: Vec<(String, String)>) -> Self {
-    Self { fields }
+    let raw_bytes = fields.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
+    let index = Self::build_index(&fields);
+    Self { fields, index, raw_bytes }
+  }
+
+  /// Returns the approximate encoded byte length of this form payload.
+  #[inline]
+  pub fn byte_len(&self) -> usize {
+    self.raw_bytes
   }
 
   /// Returns the first value associated with `key`.
   #[inline]
   pub fn get(&self, key: &str) -> Option<&str> {
+    if let Some(ref index) = self.index {
+      return index.get(key).and_then(|idxs| idxs.first()).and_then(|&i| self.fields.get(i)).map(|(_, v)| v.as_str());
+    }
     self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
   }
 
   /// Iterates over all values associated with `key`.
   pub fn get_all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    self.fields.iter().filter(move |(k, _)| k == key).map(|(_, v)| v.as_str())
+    enum Iter<'a> {
+      Indexed { fields: &'a [(String, String)], indices: std::slice::Iter<'a, usize> },
+      Linear { iter: std::slice::Iter<'a, (String, String)>, key: &'a str },
+    }
+    impl<'a> Iterator for Iter<'a> {
+      type Item = &'a str;
+      fn next(&mut self) -> Option<Self::Item> {
+        match self {
+          Self::Indexed { fields, indices } => indices.next().and_then(|&i| fields.get(i)).map(|(_, v)| v.as_str()),
+          Self::Linear { iter, key } => iter.find(|(k, _)| k == *key).map(|(_, v)| v.as_str()),
+        }
+      }
+    }
+    if let Some(ref index) = self.index {
+      let indices = index.get(key).map_or(&[][..], Vec::as_slice).iter();
+      Iter::Indexed { fields: &self.fields, indices }
+    } else {
+      Iter::Linear { iter: self.fields.iter(), key }
+    }
   }
 
   /// Returns all parsed `(key, value)` pairs in order.
@@ -251,9 +336,12 @@ impl ActionOutcome {
   }
 
   /// Creates a redirect outcome with an explicit 3xx status code.
+  ///
+  /// Rejects header-unsafe values, protocol-relative targets (`//...`), and unsafe URL schemes
+  /// (`javascript:`, `data:`, etc.).
   pub fn redirect_with_status(status: u16, location: impl Into<String>) -> Result<Self, ActionError> {
     let location = location.into();
-    if !(300..400).contains(&status) || location.is_empty() || !is_valid_http_field_value(&location) {
+    if !(300..400).contains(&status) || location.is_empty() || !is_valid_http_field_value(&location) || !is_safe_redirect_location(&location) {
       return Err(ActionError::bad_request("invalid redirect location or status"));
     }
     Ok(Self::Redirect { location, status })
@@ -262,7 +350,7 @@ impl ActionOutcome {
   /// Serializes `value` as JSON into [`ActionOutcome::Data`].
   #[cfg(feature = "json")]
   pub fn json<T: serde::Serialize>(value: &T) -> Result<Self, ActionError> {
-    serde_json::to_vec(value).map(Self::Data).map_err(|e| ActionError::internal(format!("failed to serialize action response: {e}")))
+    serde_json::to_vec(value).map(Self::Data).map_err(|_| ActionError::internal("failed to serialize action response"))
   }
 }
 
@@ -338,7 +426,7 @@ impl From<ActionOutcome> for ActionResponse {
   }
 }
 
-type ActionHandler = Arc<dyn for<'a> Fn(ActionPayload<'a>) -> BoxFuture<'static, Result<ActionResponse, ActionError>> + Send + Sync>;
+type ActionHandler = Arc<dyn for<'a> Fn(ActionPayload<'a>, usize) -> BoxFuture<'static, Result<ActionResponse, ActionError>> + Send + Sync>;
 
 /// Typed registry of SSR Server Actions dispatched by name.
 #[derive(Clone)]
@@ -398,6 +486,28 @@ impl ActionRegistry {
     Ok(self)
   }
 
+  fn register_decoded<T, F, Fut, R, D>(self, name: impl Into<String>, decode: D, handler: F) -> Result<Self, SsrError>
+  where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<R, ActionError>> + Send + 'static,
+    R: Into<ActionResponse>,
+    D: Fn(ActionPayload<'_>, usize) -> Result<T, ActionError> + Send + Sync + 'static,
+  {
+    let handler = Arc::new(handler);
+    self.insert_handler(
+      name,
+      Arc::new(move |payload, max_body_bytes| {
+        let input = match decode(payload, max_body_bytes) {
+          Ok(v) => v,
+          Err(e) => return Box::pin(std::future::ready(Err(e))),
+        };
+        let h = Arc::clone(&handler);
+        Box::pin(async move { h(input).await.map(Into::into) })
+      }),
+    )
+  }
+
   /// Registers a Server Action that receives URL-encoded [`FormData`].
   pub fn register_form<F, Fut, R>(self, name: impl Into<String>, handler: F) -> Result<Self, SsrError>
   where
@@ -405,20 +515,14 @@ impl ActionRegistry {
     Fut: Future<Output = Result<R, ActionError>> + Send + 'static,
     R: Into<ActionResponse>,
   {
-    let handler = Arc::new(handler);
-    self.insert_handler(
+    self.register_decoded(
       name,
-      Arc::new(move |payload| {
-        let form = match payload {
-          ActionPayload::Form(f) => f,
-          ActionPayload::Bytes(b) => FormData::parse(b),
-          ActionPayload::Json(_) | ActionPayload::Postcard(_) => {
-            return Box::pin(std::future::ready(Err(ActionError::bad_request("expected application/x-www-form-urlencoded payload"))));
-          }
-        };
-        let h = Arc::clone(&handler);
-        Box::pin(async move { h(form).await.map(Into::into) })
-      }),
+      |payload, _max_body_bytes| match payload {
+        ActionPayload::Form(f) => Ok(f),
+        ActionPayload::Bytes(b) => FormData::try_parse(b, DEFAULT_MAX_FORM_FIELDS),
+        ActionPayload::Json(_) | ActionPayload::Postcard(_) => Err(ActionError::bad_request("expected application/x-www-form-urlencoded payload")),
+      },
+      handler,
     )
   }
 
@@ -431,21 +535,13 @@ impl ActionRegistry {
     Fut: Future<Output = Result<R, ActionError>> + Send + 'static,
     R: Into<ActionResponse>,
   {
-    let handler = Arc::new(handler);
-    self.insert_handler(
+    self.register_decoded(
       name,
-      Arc::new(move |payload| {
-        let decoded: Result<T, ActionError> = match payload {
-          ActionPayload::Json(b) | ActionPayload::Bytes(b) => serde_json::from_slice(b).map_err(|e| ActionError::bad_request(format!("invalid JSON action payload: {e}"))),
-          ActionPayload::Form(_) | ActionPayload::Postcard(_) => Err(ActionError::bad_request("expected application/json payload")),
-        };
-        let input = match decoded {
-          Ok(v) => v,
-          Err(e) => return Box::pin(std::future::ready(Err(e))),
-        };
-        let h = Arc::clone(&handler);
-        Box::pin(async move { h(input).await.map(Into::into) })
-      }),
+      |payload, _max_body_bytes| match payload {
+        ActionPayload::Json(b) | ActionPayload::Bytes(b) => serde_json::from_slice(b).map_err(|_| ActionError::bad_request("invalid JSON action payload")),
+        ActionPayload::Form(_) | ActionPayload::Postcard(_) => Err(ActionError::bad_request("expected application/json payload")),
+      },
+      handler,
     )
   }
 
@@ -457,22 +553,16 @@ impl ActionRegistry {
     Fut: Future<Output = Result<R, ActionError>> + Send + 'static,
     R: Into<ActionResponse>,
   {
-    let handler = Arc::new(handler);
-    let max_body_bytes = self.max_body_bytes;
-    self.insert_handler(
+    self.register_decoded(
       name,
-      Arc::new(move |payload| {
-        let decoded: Result<T, ActionError> = match payload {
-          ActionPayload::Postcard(b) | ActionPayload::Bytes(b) => decode_postcard(b, max_body_bytes).map_err(|e| ActionError::bad_request(format!("invalid postcard action payload: {e}"))),
-          ActionPayload::Form(_) | ActionPayload::Json(_) => Err(ActionError::bad_request("expected application/postcard payload")),
-        };
-        let input = match decoded {
-          Ok(v) => v,
-          Err(e) => return Box::pin(std::future::ready(Err(e))),
-        };
-        let h = Arc::clone(&handler);
-        Box::pin(async move { h(input).await.map(Into::into) })
-      }),
+      |payload, max_body_bytes| match payload {
+        ActionPayload::Postcard(b) | ActionPayload::Bytes(b) => decode_postcard(b, max_body_bytes).map_err(|e| match e {
+          SsrError::Limit(_) => ActionError::custom(413, "action payload too large").with_code("PAYLOAD_TOO_LARGE"),
+          _ => ActionError::bad_request("invalid postcard action payload"),
+        }),
+        ActionPayload::Form(_) | ActionPayload::Json(_) => Err(ActionError::bad_request("expected application/postcard payload")),
+      },
+      handler,
     )
   }
 
@@ -486,14 +576,14 @@ impl ActionRegistry {
     let handler = Arc::new(handler);
     self.insert_handler(
       name,
-      Arc::new(move |payload| {
+      Arc::new(move |payload, _max_body_bytes| {
         let fut = handler(payload);
         Box::pin(async move { fut.await.map(Into::into) })
       }),
     )
   }
 
-  /// Dispatches `payload` to the registered action `name`.
+  /// Dispatches `payload` to the registered action `name`, enforcing `max_body_bytes`.
   pub async fn dispatch(&self, name: &str, payload: ActionPayload<'_>) -> Result<ActionResponse, ActionError> {
     if !is_valid_action_name(name) {
       return Err(ActionError::not_found("server action not found"));
@@ -501,6 +591,13 @@ impl ActionRegistry {
     let Some(handler) = self.handlers.get(name) else {
       return Err(ActionError::not_found("server action not found"));
     };
-    handler(payload).await
+    let payload_bytes = match &payload {
+      ActionPayload::Form(f) => f.byte_len(),
+      ActionPayload::Json(b) | ActionPayload::Postcard(b) | ActionPayload::Bytes(b) => b.len(),
+    };
+    if payload_bytes > self.max_body_bytes {
+      return Err(ActionError::custom(413, "action payload too large").with_code("PAYLOAD_TOO_LARGE"));
+    }
+    handler(payload, self.max_body_bytes).await
   }
 }

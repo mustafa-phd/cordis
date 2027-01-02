@@ -106,6 +106,10 @@ mod native {
       }
       return Some(false);
     }
+    #[inline]
+    fn is_valid_simple_dns_label(lb: &[u8]) -> bool {
+      !lb.is_empty() && lb.len() <= 63 && lb[0] != b'-' && lb[lb.len() - 1] != b'-' && !(lb.len() >= 4 && lb[..4].eq_ignore_ascii_case(b"xn--"))
+    }
     let (mut i, mut label_start, mut last_label_has_alpha, mut simple, mut host_end) = (0usize, 0usize, false, true, auth.len());
     while i < auth.len() {
       let b = auth[i];
@@ -117,8 +121,7 @@ mod native {
         break;
       }
       if b == b'.' {
-        let lb = &auth[label_start..i];
-        if lb.is_empty() || lb.len() > 63 || lb[0] == b'-' || lb[lb.len() - 1] == b'-' || (lb.len() >= 4 && lb[..4].eq_ignore_ascii_case(b"xn--")) {
+        if !is_valid_simple_dns_label(&auth[label_start..i]) {
           simple = false;
         }
         label_start = i + 1;
@@ -130,13 +133,8 @@ mod native {
       }
       i += 1;
     }
-    if host_end == 0 || host_end > 253 {
+    if host_end == 0 || host_end > 253 || (simple && (!last_label_has_alpha || !is_valid_simple_dns_label(&auth[label_start..host_end]))) {
       simple = false;
-    } else if simple {
-      let lb = &auth[label_start..host_end];
-      if lb.is_empty() || lb.len() > 63 || lb[0] == b'-' || lb[lb.len() - 1] == b'-' || !last_label_has_alpha || (lb.len() >= 4 && lb[..4].eq_ignore_ascii_case(b"xn--")) {
-        simple = false;
-      }
     }
     if host_end < auth.len() {
       let port = &auth[host_end + 1..];

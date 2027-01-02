@@ -54,6 +54,7 @@ async fn csrf_middleware_safe_bypass_signed_double_submit_and_form_preservation(
   let r_hdr = srv
     .inject(
       Request::post("/submit")
+        .with_tls(true)
         .with_header("host", "example.com")
         .with_header("origin", "https://example.com")
         .with_header("sec-fetch-site", "same-origin")
@@ -70,6 +71,7 @@ async fn csrf_middleware_safe_bypass_signed_double_submit_and_form_preservation(
   let r_form = srv
     .inject(
       Request::post("/submit")
+        .with_tls(true)
         .with_header("host", "example.com")
         .with_header("origin", "https://example.com")
         .with_header("content-type", "application/x-www-form-urlencoded")
@@ -216,6 +218,7 @@ async fn ssr_server_actions_progressive_enhancement_streaming_json_and_csrf() {
   let r_redirect = srv
     .inject(
       Request::post("/_actions/create_item")
+        .with_tls(true)
         .with_header("host", "example.com")
         .with_header("origin", "https://example.com")
         .with_header("content-type", "application/x-www-form-urlencoded")
@@ -230,6 +233,7 @@ async fn ssr_server_actions_progressive_enhancement_streaming_json_and_csrf() {
   let r_json_redir = srv
     .inject(
       Request::post("/_actions/create_item")
+        .with_tls(true)
         .with_header("host", "example.com")
         .with_header("origin", "https://example.com")
         .with_header("x-cordis-action", "1")
@@ -247,6 +251,7 @@ async fn ssr_server_actions_progressive_enhancement_streaming_json_and_csrf() {
   let r_err = srv
     .inject(
       Request::post("/_actions/create_item")
+        .with_tls(true)
         .with_header("host", "example.com")
         .with_header("origin", "https://example.com")
         .with_header("accept", "application/json")
@@ -266,6 +271,7 @@ async fn ssr_server_actions_progressive_enhancement_streaming_json_and_csrf() {
   let r_html = srv
     .inject(
       Request::post("/_actions/render_fragment")
+        .with_tls(true)
         .with_header("host", "example.com")
         .with_header("origin", "https://example.com")
         .with_header("content-type", "application/x-www-form-urlencoded")
@@ -277,4 +283,280 @@ async fn ssr_server_actions_progressive_enhancement_streaming_json_and_csrf() {
   assert_eq!(r_html.status, 200);
   assert_eq!(r_html.headers.get("cache-control"), Some("private, no-store"));
   assert!(r_html.into_text().await.unwrap().contains("<strong>Hello Cordis</strong>"));
+}
+
+#[tokio::test]
+async fn csrf_fetch_metadata_fail_closed_rfc6454_scheme_and_proxy_aware_origin() {
+  use cordis_server::middleware::forwarded::TrustProxyConfig;
+  use std::net::IpAddr;
+
+  // 1. Fetch-Metadata-only mode (require_token = false, check_fetch_metadata = true) MUST fail closed
+  //    when both Origin and Sec-Fetch-Site are omitted on unsafe requests.
+  let (ctx, srv) = setup();
+  let cfg = CsrfConfig { require_token: false, check_fetch_metadata: true, ..Default::default() };
+  cordis_server::middleware::csrf::register(&ctx, cfg).unwrap();
+  srv
+    .post_async(&ctx, "/mutate", |_req: Request, res: Response| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+
+  let r_empty = srv.inject(Request::post("/mutate").with_header("host", "example.com")).await;
+  assert_eq!(r_empty.status, 403, "Fetch-Metadata-only mode must fail closed when Origin and Sec-Fetch-Site are both absent");
+
+  let r_same = srv.inject(Request::post("/mutate").with_header("host", "example.com").with_header("sec-fetch-site", "same-origin")).await;
+  assert_eq!(r_same.status, 200);
+
+  let r_http_ok = srv.inject(Request::post("/mutate").with_header("host", "example.com").with_header("origin", "http://example.com")).await;
+  assert_eq!(r_http_ok.status, 200);
+
+  // 2. RFC 6454 exact scheme match: http request with https:// origin -> 403; https request with http:// origin -> 403.
+  let r_http_vs_https = srv.inject(Request::post("/mutate").with_header("host", "example.com").with_header("origin", "https://example.com")).await;
+  assert_eq!(r_http_vs_https.status, 403, "HTTP request must reject https:// Origin");
+
+  let r_https_vs_http = srv.inject(Request::post("/mutate").with_tls(true).with_header("host", "example.com").with_header("origin", "http://example.com")).await;
+  assert_eq!(r_https_vs_http.status, 403, "HTTPS request must reject http:// Origin");
+
+  let r_https_ok = srv.inject(Request::post("/mutate").with_tls(true).with_header("host", "example.com").with_header("origin", "https://example.com")).await;
+  assert_eq!(r_https_ok.status, 200);
+
+  // 3. Proxy-aware scheme & host matching via X-Forwarded-Proto + X-Forwarded-Host when trusted.
+  let ctx_p = Context::new();
+  let scfg = ServerConfig { trust_proxy: TrustProxyConfig::Ranges(vec!["loopback".into()]), ..Default::default() };
+  let srv_p = Server::new_in_memory(&ctx_p, scfg).unwrap();
+  let pcfg = CsrfConfig { require_token: false, check_fetch_metadata: true, ..Default::default() };
+  cordis_server::middleware::csrf::register(&ctx_p, pcfg).unwrap();
+  srv_p
+    .post_async(&ctx_p, "/p", |_req: Request, res: Response| async move {
+      res.text("proxied");
+      Ok(())
+    })
+    .unwrap();
+
+  let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+  let r_proxy_ok = srv_p
+    .inject(
+      Request::post("/p")
+        .with_remote_ip(loopback)
+        .with_header("host", "internal.local:8080")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "public.example")
+        .with_header("origin", "https://public.example"),
+    )
+    .await;
+  assert_eq!(r_proxy_ok.status, 200);
+
+  let r_proxy_bad_scheme = srv_p
+    .inject(
+      Request::post("/p")
+        .with_remote_ip(loopback)
+        .with_header("host", "internal.local:8080")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "public.example")
+        .with_header("origin", "http://public.example"),
+    )
+    .await;
+  assert_eq!(r_proxy_bad_scheme.status, 403);
+
+  let r_proxy_bad_host = srv_p
+    .inject(
+      Request::post("/p")
+        .with_remote_ip(loopback)
+        .with_header("host", "internal.local:8080")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "public.example")
+        .with_header("origin", "https://internal.local:8080"),
+    )
+    .await;
+  assert_eq!(r_proxy_bad_host.status, 403);
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn server_actions_pre_body_guards_meta_forwarding_custom_redirect_status_and_binary_content_type() {
+  use cordis_server::ServerActionOptions;
+  use cordis_ssr::{ActionRegistry, ActionResponse};
+
+  let (ctx, srv) = setup();
+  let keys = Arc::new(CookieKeyRing::new(CookieKey::from_bytes([0x88; 32])));
+  let token = generate_token(&keys).unwrap();
+
+  let registry = ActionRegistry::new()
+    .with_max_body_bytes(64)
+    .register_form("redir_meta", |_form| async move {
+      let r = ActionResponse::redirect_with_status(307, "/after")?;
+      r.meta.insert_header("x-action-meta", "redir");
+      r.meta.append_header("set-cookie", "flash=ok; Path=/");
+      Ok(r)
+    })
+    .unwrap()
+    .register_form("bin_meta", |_form| async move {
+      let r = ActionResponse::data(vec![0x00, 0x01, 0x02, 0x03]);
+      r.meta.insert_header("content-type", "application/octet-stream");
+      r.meta.insert_header("x-action-meta", "binary");
+      Ok(r)
+    })
+    .unwrap()
+    .register_form("empty_meta", |_form| async move {
+      let r = ActionResponse::empty();
+      r.meta.insert_header("x-action-meta", "empty");
+      r.meta.append_header("set-cookie", "cleared=1; Path=/");
+      Ok(r)
+    })
+    .unwrap();
+
+  srv.mount_server_actions_with_options(&ctx, "/_actions", registry.clone(), ServerActionOptions::new().with_csrf_keys(Arc::clone(&keys))).unwrap();
+
+  let base_post = |path: &str| {
+    Request::post(path)
+      .with_tls(true)
+      .with_header("host", "example.com")
+      .with_header("origin", "https://example.com")
+      .with_header("cookie", format!("cordis_csrf={token}"))
+      .with_header("x-csrf-token", &token)
+  };
+
+  // 1. text/plain rejected with 415 by default.
+  let r_plain = srv.inject(base_post("/_actions/empty_meta").with_header("content-type", "text/plain").with_body("a=1")).await;
+  assert_eq!(r_plain.status, 415);
+
+  // 2. Oversized Content-Length rejected pre-body with 413.
+  let r_big = srv.inject(base_post("/_actions/empty_meta").with_header("content-type", "application/x-www-form-urlencoded").with_header("content-length", "99999").with_body("a=1")).await;
+  assert_eq!(r_big.status, 413);
+
+  // 3. Redirect forwards meta headers/cookies on both form redirect and enhanced JSON redirect,
+  //    and preserves custom status (307) in JSON redirect payload.
+  let r_redir = srv.inject(base_post("/_actions/redir_meta").with_header("content-type", "application/x-www-form-urlencoded").with_body("a=1")).await;
+  assert_eq!(r_redir.status, 307);
+  assert_eq!(r_redir.headers.get("location"), Some("/after"));
+  assert_eq!(r_redir.headers.get("x-action-meta"), Some("redir"));
+  assert_eq!(r_redir.headers.get("set-cookie"), Some("flash=ok; Path=/"));
+
+  let r_json_redir = srv.inject(base_post("/_actions/redir_meta").with_header("x-cordis-action", "1").with_header("content-type", "application/x-www-form-urlencoded").with_body("a=1")).await;
+  assert_eq!(r_json_redir.status, 200);
+  assert_eq!(r_json_redir.headers.get("x-cordis-action-redirect"), Some("/after"));
+  assert_eq!(r_json_redir.headers.get("x-action-meta"), Some("redir"));
+  assert_eq!(r_json_redir.headers.get("set-cookie"), Some("flash=ok; Path=/"));
+  let json_redir_body = r_json_redir.into_text().await.unwrap();
+  assert!(json_redir_body.contains(r#""status":307"#), "JSON redirect must preserve custom status 307: {json_redir_body}");
+
+  // 4. Binary ActionOutcome::Data preserves custom Content-Type (not overwritten with application/json) and forwards meta.
+  let r_bin = srv.inject(base_post("/_actions/bin_meta").with_header("content-type", "application/x-www-form-urlencoded").with_body("a=1")).await;
+  assert_eq!(r_bin.status, 200);
+  assert_eq!(r_bin.headers.get("content-type"), Some("application/octet-stream"));
+  assert_eq!(r_bin.headers.get("x-action-meta"), Some("binary"));
+  assert_eq!(r_bin.body.into_bytes().await.unwrap().as_ref(), &[0x00, 0x01, 0x02, 0x03]);
+
+  // 5. Empty outcome forwards meta headers/cookies.
+  let r_empty = srv.inject(base_post("/_actions/empty_meta").with_header("content-type", "application/x-www-form-urlencoded").with_body("a=1")).await;
+  assert_eq!(r_empty.status, 204);
+  assert_eq!(r_empty.headers.get("x-action-meta"), Some("empty"));
+  assert_eq!(r_empty.headers.get("set-cookie"), Some("cleared=1; Path=/"));
+
+  // 6. allow_text_plain(true) opts in to text/plain bodies.
+  let (ctx2, srv2) = setup();
+  srv2.mount_server_actions_with_options(&ctx2, "/_actions", registry, ServerActionOptions::new().with_csrf_keys(Arc::clone(&keys)).with_allow_text_plain(true)).unwrap();
+  let r_plain_ok = srv2.inject(base_post("/_actions/empty_meta").with_header("content-type", "text/plain").with_body("a=1")).await;
+  assert_eq!(r_plain_ok.status, 204);
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn live_http_csrf_middleware_and_server_actions_integration() {
+  use crate::common::{connect_loopback, dispose, start_with, timed};
+  use cordis_server::ServerActionOptions;
+  use cordis_ssr::{ActionRegistry, ActionResponse};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  async fn raw_http(port: u16, req: &str) -> String {
+    let mut stream = connect_loopback(port).await;
+    timed(stream.write_all(req.as_bytes()), "write").await.unwrap();
+    let mut buf = Vec::new();
+    timed(stream.read_to_end(&mut buf), "read").await.unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+  }
+
+  let (ctx, srv) = start_with(|c| c.compression.enabled = false).await;
+  let keys = Arc::new(CookieKeyRing::new(CookieKey::from_bytes([0x99; 32])));
+  cordis_server::middleware::csrf::register_with_keys(&ctx, CsrfConfig::default().with_exempt_paths(["/_actions"]), Arc::clone(&keys)).unwrap();
+
+  srv.get_handler(&ctx, "/form", |CsrfToken(tok): CsrfToken| async move { format!("tok={tok}") }).unwrap();
+  srv
+    .post_async(&ctx, "/submit", |req: Request, res: Response| async move {
+      let body = req.text().await?;
+      res.text(format!("ok:{body}"));
+      Ok(())
+    })
+    .unwrap();
+
+  #[derive(serde::Deserialize)]
+  struct EchoIn {
+    msg: String,
+  }
+  let registry = ActionRegistry::new()
+    .register_json::<EchoIn, _, _, _>("echo", |p| async move {
+      let r = ActionResponse::data(format!(r#"{{"echo":"{}"}}"#, p.msg).into_bytes());
+      r.meta.insert_header("x-live-action", "yes");
+      Ok(r)
+    })
+    .unwrap();
+  srv.mount_server_actions_with_options(&ctx, "/_actions", registry, ServerActionOptions::new().with_csrf_keys(Arc::clone(&keys))).unwrap();
+
+  let port = srv.port();
+
+  // 1. Live GET /form issues signed CSRF cookie.
+  let get_res = raw_http(port, &format!("GET /form HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+  assert!(get_res.starts_with("HTTP/1.1 200 OK\r\n"), "GET /form failed: {get_res:?}");
+  let token = get_res
+    .lines()
+    .find_map(|l| l.strip_prefix("set-cookie: ").or_else(|| l.strip_prefix("Set-Cookie: ")).and_then(|v| extract_cookie_value(v.trim(), "cordis_csrf")))
+    .expect("csrf set-cookie header");
+
+  // 2. Live POST /submit with mismatched scheme Origin (https on http listener) -> 403.
+  let bad_scheme = raw_http(
+    port,
+    &format!(
+      "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://127.0.0.1:{port}\r\nCookie: cordis_csrf={token}\r\nX-CSRF-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+    ),
+  )
+  .await;
+  assert!(bad_scheme.starts_with("HTTP/1.1 403 "), "scheme mismatch must be 403: {bad_scheme:?}");
+
+  // 3. Live POST /submit with matching http Origin + cookie + header -> 200.
+  let good_post = raw_http(
+    port,
+    &format!(
+      "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: cordis_csrf={token}\r\nX-CSRF-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+    ),
+  )
+  .await;
+  assert!(good_post.starts_with("HTTP/1.1 200 OK\r\n") && good_post.ends_with("ok:hi"), "valid live CSRF POST failed: {good_post:?}");
+
+  // 4. Live Server Action: missing CSRF -> 403; text/plain -> 415; valid JSON + CSRF -> 200 + meta header.
+  let act_no_csrf =
+    raw_http(port, &format!("POST /_actions/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"msg\":\"hi\"}}")).await;
+  assert!(act_no_csrf.starts_with("HTTP/1.1 403 "), "action without CSRF must be 403: {act_no_csrf:?}");
+
+  let act_plain = raw_http(
+    port,
+    &format!(
+      "POST /_actions/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: cordis_csrf={token}\r\nX-CSRF-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+    ),
+  )
+  .await;
+  assert!(act_plain.starts_with("HTTP/1.1 415 "), "action text/plain must be 415: {act_plain:?}");
+
+  let act_ok = raw_http(
+    port,
+    &format!(
+      "POST /_actions/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: cordis_csrf={token}\r\nX-CSRF-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"msg\":\"hi\"}}"
+    ),
+  )
+  .await;
+  assert!(act_ok.starts_with("HTTP/1.1 200 OK\r\n"), "valid live action failed: {act_ok:?}");
+  assert!(act_ok.to_ascii_lowercase().contains("x-live-action: yes"), "missing forwarded meta header: {act_ok:?}");
+  assert!(act_ok.ends_with(r#"{"echo":"hi"}"#), "unexpected action body: {act_ok:?}");
+
+  dispose(&ctx).await;
 }

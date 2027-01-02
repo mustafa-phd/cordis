@@ -73,25 +73,23 @@ pub(crate) fn unquote_http_string(v: &str) -> Option<Cow<'_, str>> {
   }
   None
 }
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
-pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
-  let has = h.get_all_iter("vary").any(|v| {
-    v.split(',').any(|p| {
-      let t = trim_http_ows(p);
-      t == "*" || t.eq_ignore_ascii_case("accept-encoding")
-    })
-  });
-  (!has).then(|| h.append_sanitized("vary", "Accept-Encoding"));
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
-pub(crate) fn merge_vary_token(h: &mut Headers, token: &str) {
-  let has = h.get_all_iter("vary").any(|v| {
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression", feature = "ssr")))]
+#[inline]
+pub(crate) fn has_vary_token(h: &Headers, token: &str) -> bool {
+  h.get_all_iter("vary").any(|v| {
     v.split(',').any(|p| {
       let t = trim_http_ows(p);
       t == "*" || t.eq_ignore_ascii_case(token)
     })
-  });
-  if has {
+  })
+}
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
+pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
+  (!has_vary_token(h, "accept-encoding")).then(|| h.append_sanitized("vary", "Accept-Encoding"));
+}
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
+pub(crate) fn merge_vary_token(h: &mut Headers, token: &str) {
+  if has_vary_token(h, token) {
     return;
   }
   match h.get_joined("vary") {

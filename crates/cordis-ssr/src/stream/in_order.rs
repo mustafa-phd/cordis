@@ -68,6 +68,7 @@ pub(super) struct InOrderMode {
   pub(super) buffered_bytes: usize,
   head_flush: Option<HeadFlushPending>,
   tmpl_scratch: String,
+  eb_frames: Vec<(u64, String, Html5Scanner, bool)>,
 }
 impl InOrderMode {
   pub(super) fn from_blocking(hs: HeadState, has_island: bool, buffered_bytes: usize) -> Self {
@@ -176,8 +177,34 @@ impl InOrderMode {
     if hoist_island_preload {
       self.shell_island_preloads.extend(bw.hs.hoisted.finish(None).0);
     }
-    core.register_buffered_pending(bw.pend, is_head, &bw.blocked_slots, bw.slot_scanners);
+    core.register_buffered_pending(bw.pend, is_head, &bw.blocked_slots, bw.slot_scanners, bw.error_boundaries);
     Ok((bw.segs, !bw.dirty_tail))
+  }
+  fn trip_active_error_boundary(&mut self, core: &mut StreamCore, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool, err: &SsrError) -> Result<(), SsrError> {
+    let Some((eb_id, saved_out, saved_scan, saved_head_dirty)) = self.eb_frames.pop() else {
+      return Ok(());
+    };
+    *out = saved_out;
+    self.out_scan = saved_scan;
+    self.head_dirty = saved_head_dirty;
+    let mut depth = 0usize;
+    while let Some(seg) = q.pop_front() {
+      match seg {
+        Seg::Html(h) | Seg::CleanHtml(h) => self.buffered_bytes = self.buffered_bytes.saturating_sub(h.len()),
+        Seg::DeferredData(k, p) => self.buffered_bytes = self.buffered_bytes.saturating_sub(deferred_entry_bytes(&k, &p)),
+        Seg::ErrorBoundaryStart(_) => depth += 1,
+        Seg::ErrorBoundaryEnd(end_id) => {
+          if depth == 0 && end_id == eb_id {
+            break;
+          }
+          depth = depth.saturating_sub(1);
+        }
+        _ => {}
+      }
+    }
+    let _ = core.opts.notify_error_with_digest(err);
+    let fb = core.take_eb_fallback(eb_id).unwrap_or(Html::Empty);
+    self.enqueue_walk(core, q, vec![fb], out.len(), (!hoist_head, false, None), None)
   }
   fn push_root_attrs(&mut self, core: &mut StreamCore, out: &mut String, hoist_head: bool, root_attrs: &mut Option<&mut [AttrCollector; 2]>, mut attrs: [AttrCollector; 2]) -> Result<(), SsrError> {
     if attrs_empty(&attrs) {
@@ -320,6 +347,21 @@ impl InOrderMode {
             DeferState::Allow => core.emit_deferred_script(&key, res.as_ref(), out)?,
           }
         }
+        Seg::ErrorBoundaryStart(eb_id) => {
+          let saved_out = std::mem::take(out);
+          self.eb_frames.push((eb_id, saved_out, self.out_scan.clone(), self.head_dirty));
+        }
+        Seg::ErrorBoundaryEnd(_eb_id) => {
+          if let Some((_, mut saved_out, _, _)) = self.eb_frames.pop() {
+            let inner = std::mem::take(out);
+            if saved_out.is_empty() {
+              *out = inner;
+            } else {
+              saved_out.push_str(&inner);
+              *out = saved_out;
+            }
+          }
+        }
         Seg::Slot(id) => {
           let idx = slot_index(id, core.base_id)?;
           let Some(slot) = slot_take(&mut self.ready, idx) else {
@@ -333,6 +375,13 @@ impl InOrderMode {
             ReadySlot::Err(e) => {
               let efb = slot_take(&mut core.err_fbs, idx);
               let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && efb.is_some();
+              if !matches!(e, SsrError::Aborted) && !self.eb_frames.is_empty() && (efb.is_none() || core.opts.error_mode == ErrorMode::Strict) {
+                slot_take(&mut core.head_slots, idx);
+                core.take_blocked_defer_slot(id);
+                core.take_slot_scanner(id);
+                self.trip_active_error_boundary(core, q, out, hoist_head, &e)?;
+                continue;
+              }
               match resolve_boundary_outcome(Err(e), efb, &core.opts) {
                 BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
                 BoundaryOutcome::Strict(e) => return Ok(DrainStop::StrictErr(id, e)),
@@ -362,6 +411,11 @@ impl InOrderMode {
               let resolved = match res {
                 Ok(payload) => Ok(payload),
                 Err(SsrError::Aborted) => return Err(SsrError::Aborted),
+                Err(e @ SsrError::Limit(_)) => return Err(e),
+                Err(e) if !self.eb_frames.is_empty() => {
+                  self.trip_active_error_boundary(core, q, out, hoist_head, &e)?;
+                  continue;
+                }
                 Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
                 Err(e) => Err(core.resolve_deferred_error(&e)),
               };
@@ -595,7 +649,7 @@ impl InOrderMode {
       let stop = self.drain_queue(core, &mut q, &mut out, true, None);
       (self.q, self.out) = (q, out);
       let mut stop = stop?;
-      if !matches!(stop, DrainStop::Done) && !self.flushed {
+      if !matches!(stop, DrainStop::Done) && !self.flushed && self.eb_frames.is_empty() {
         let ds = if let DrainStop::StrictErr(id, e) = stop {
           stop = DrainStop::Done;
           Some((id, e))
@@ -618,7 +672,7 @@ impl InOrderMode {
         DrainStop::StrictErr(_, e) => return Err(e),
         DrainStop::Blocked => match self.poll_blocked(core, cx)? {
           Poll::Pending => {
-            return Ok(if self.flushed && !self.out.is_empty() && self.out.len() >= core.opts.progressive_chunk_size.unwrap_or(0) {
+            return Ok(if self.flushed && self.eb_frames.is_empty() && !self.out.is_empty() && self.out.len() >= core.opts.progressive_chunk_size.unwrap_or(0) {
               Poll::Ready(Some(self.flush_out_chunk(core)?))
             } else {
               Poll::Pending
