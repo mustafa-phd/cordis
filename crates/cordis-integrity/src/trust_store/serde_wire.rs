@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::sorted_seq_seed;
 use crate::pqc::MlDsa65Signature;
 use serde::de;
 use serde::ser::SerializeSeq;
@@ -84,11 +85,17 @@ impl_seq_seed!(
   }
 );
 #[derive(Clone, Copy)]
-pub(super) struct TrustStoreSeed<'a>(pub(super) Option<&'a ErrorSlot>);
+pub(super) struct TrustStoreSeed<'a>(pub(super) Option<&'a ErrorSlot>, pub(super) bool);
 impl_seq_seed!(
   TrustStoreSeed<'_> => TrustStore,
   expecting: "trust store",
-  de: |s, d| d.deserialize_tuple(7, s),
+  de: |s, d| {
+    if d.is_human_readable() {
+      d.deserialize_seq(s)
+    } else {
+      d.deserialize_tuple(if s.1 { 8 } else { 7 }, s)
+    }
+  },
   visit_seq: |s, seq| {
     let keys = seq
       .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", s.0, MlDsa65PublicKey::de_seed(s.0)))?
@@ -109,7 +116,25 @@ impl_seq_seed!(
     let delegations = seq
       .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, "trust store delegations", s.0, PathDelegationSeed(s.0)))?
       .ok_or_else(|| de::Error::invalid_length(6, &s))?;
-    slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names, delegations))
+    let root_threshold: usize = if s.1 {
+      match seq.next_element::<u32>()? {
+        Some(raw) => {
+          if raw < 2 {
+            return slot_check(s.0, Err(IntegrityError::PolicyViolation(format!("trust store root_threshold {raw} in extended format must be >= 2"))));
+          }
+          raw as usize
+        }
+        None => return Err(de::Error::invalid_length(7, &s)),
+      }
+    } else if let Some(raw) = seq.next_element::<u32>()? {
+      if raw == 0 {
+        return slot_check(s.0, Err(IntegrityError::PolicyViolation("trust store root_threshold 0 must be within 1..=64".into())));
+      }
+      raw as usize
+    } else {
+      1
+    };
+    slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, (version, root_threshold), roles, signer_names, delegations))
   }
 );
 #[derive(Clone, Copy)]
@@ -124,17 +149,39 @@ impl_seq_seed!(
     Ok(RootCounterSignature { key_id, signature })
   }
 );
-pub(super) struct TrustStoreUpdateSeed<'a>(pub(super) &'a ErrorSlot);
+#[derive(Clone, Copy)]
+pub(super) struct TrustStoreUpdateSeed<'a>(pub(super) &'a ErrorSlot, pub(super) bool, pub(super) bool);
 impl_seq_seed!(
   TrustStoreUpdateSeed<'_> => TrustStoreUpdate,
   expecting: "trust store update",
-  de: |s, d| d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store", "counter_signature"], s),
+  de: |s, d| {
+    if s.2 {
+      d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store", "counter_signature", "additional_signatures"], s)
+    } else {
+      d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store", "counter_signature"], s)
+    }
+  },
   visit_seq: |s, seq| {
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
-    let store = seq.next_element_seed(TrustStoreSeed(Some(s.0)))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let store = seq.next_element_seed(TrustStoreSeed(Some(s.0), s.1))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     let counter_signature = seq.next_element_seed(crate::error::OptionSeed(RootCounterSignatureSeed(s.0)))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
-    Ok(TrustStoreUpdate { version, expires_at, store, counter_signature })
+    let additional_signatures = if s.2 {
+      seq
+        .next_element_seed(sorted_seq_seed(
+          TrustStore::DEFAULT_MAX_ROOT_SIGNATURES - 1,
+          "trust store additional root signatures",
+          Some("trust store extended update must contain at least one additional root signature"),
+          s.0,
+          RootCounterSignatureSeed(s.0),
+          |a, b| a.key_id.cmp(&b.key_id),
+          |kind, sig| format!("{kind} trust store root signature for ML-DSA-65 key {}", sig.key_id),
+        ))?
+        .ok_or_else(|| de::Error::invalid_length(4, &s))?
+    } else {
+      Vec::new()
+    };
+    Ok(TrustStoreUpdate { version, expires_at, store, counter_signature, additional_signatures })
   }
 );
 struct IterSeq<F>(usize, F);
@@ -155,22 +202,36 @@ where
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
-    (
-      self.keys.as_slice(),
-      self.revoked.as_slice(),
-      IterSeq(self.metas.len(), || self.metas.iter().map(KeyMeta::window)),
-      self.version,
-      IterSeq(self.metas.len(), || self.metas.iter().map(|m| m.roles().bits())),
-      IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str()))),
-      IterSeq(self.delegations.len(), || {
-        self.delegations.iter().map(|d| (d.name.as_str(), d.roles.bits(), d.key_ids.as_slice(), d.path_patterns.as_slice(), d.path_hash_prefixes.as_slice(), d.terminating))
-      }),
-    )
-      .serialize(s)
+    let windows = IterSeq(self.metas.len(), || self.metas.iter().map(KeyMeta::window));
+    let roles = IterSeq(self.metas.len(), || self.metas.iter().map(|m| m.roles().bits()));
+    let signer_names = IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str())));
+    let delegations = IterSeq(self.delegations.len(), || {
+      self.delegations.iter().map(|d| (d.name.as_str(), d.roles.bits(), d.key_ids.as_slice(), d.path_patterns.as_slice(), d.path_hash_prefixes.as_slice(), d.terminating))
+    });
+    if self.root_threshold == 1 {
+      (self.keys.as_slice(), self.revoked.as_slice(), windows, self.version, roles, signer_names, delegations).serialize(s)
+    } else {
+      (self.keys.as_slice(), self.revoked.as_slice(), windows, self.version, roles, signer_names, delegations, self.root_threshold as u32).serialize(s)
+    }
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de::DeserializeSeed::deserialize(TrustStoreSeed(None), d)
+    de::DeserializeSeed::deserialize(TrustStoreSeed(None, false), d)
+  }
+}
+impl Serialize for TrustStoreUpdate {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let field_count = if self.additional_signatures.is_empty() { 4 } else { 5 };
+    let mut st = s.serialize_struct("TrustStoreUpdate", field_count)?;
+    st.serialize_field("version", &self.version)?;
+    st.serialize_field("expires_at", &self.expires_at)?;
+    st.serialize_field("store", &self.store)?;
+    st.serialize_field("counter_signature", &self.counter_signature)?;
+    if !self.additional_signatures.is_empty() {
+      st.serialize_field("additional_signatures", &self.additional_signatures)?;
+    }
+    st.end()
   }
 }

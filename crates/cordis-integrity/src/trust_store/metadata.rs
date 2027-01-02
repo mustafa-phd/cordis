@@ -1,7 +1,9 @@
-use super::delegation::{PathDelegation, normalize_target_path};
+use super::delegation::{PathDelegation, normalize_target_path, target_path_hash_hex};
 use super::{KeyRoles, TrustStore};
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_hex_lower_stack, encode_postcard_bounded};
-use crate::error::{ErrorSlot, IntegrityError, bounded_str_seed, check_bounded_str, check_limit, check_version, map_decode_err, map_encode_bounded_err, ser_err, slot_check};
+use crate::error::{
+  ErrorSlot, IntegrityError, bounded_str_seed, check_bounded_str, check_limit, check_strictly_sorted, check_version, map_decode_err, map_encode_bounded_err, ser_err, slot_check, sorted_seq_seed,
+};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash, constant_time_eq_32, sha256_bytes};
 use crate::pqc::{MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, current_unix_secs, sign_digest};
@@ -32,6 +34,47 @@ fn validate_target_role(role: &str) -> Result<(), IntegrityError> {
 
 fn validate_positive_version(version: u64, label: &str) -> Result<(), IntegrityError> {
   (version >= 1).then_some(()).ok_or_else(|| ser_err(format!("{label} version must be >= 1")))
+}
+
+fn check_u64_len(expected: u64, actual: usize, kind: &'static str, label_prefix: &str, name: &str) -> Result<(), IntegrityError> {
+  let actual_u64 = actual as u64;
+  if actual_u64 != expected {
+    return Err(match usize::try_from(expected) {
+      Ok(exp) => IntegrityError::InvalidLength { kind, expected: exp, actual },
+      Err(_) => IntegrityError::PolicyViolation(format!("{label_prefix} {name:?} length mismatch: expected {expected} bytes, got {actual_u64}")),
+    });
+  }
+  Ok(())
+}
+
+#[inline]
+fn hash_opt_bytes<const N: usize>(h: &mut StackBlake3Hasher<N>, bytes: Option<&[u8]>) {
+  match bytes {
+    Some(b) => {
+      h.update(&[1]);
+      h.update(b);
+    }
+    None => h.update(&[0]),
+  }
+}
+
+#[inline]
+fn delegation_signer_mask(rule: &PathDelegation, signer_bits: &FxHashMap<Blake3Hash, u64>) -> u64 {
+  let mut mask = 0u64;
+  if rule.key_ids.len() <= signer_bits.len() {
+    for id in &rule.key_ids {
+      if let Some(&bit) = signer_bits.get(id) {
+        mask |= bit;
+      }
+    }
+  } else {
+    for (id, &bit) in signer_bits {
+      if rule.authorizes_key(id) {
+        mask |= bit;
+      }
+    }
+  }
+  mask
 }
 
 /// Short-lived TUF Timestamp metadata pinning the latest signed [`SnapshotMeta`].
@@ -155,9 +198,7 @@ impl SnapshotMeta {
     for entry in &self.entries {
       validate_target_role(&entry.target_role)?;
       validate_positive_version(entry.version, "TUF snapshot entry")?;
-      if let Some(p) = prev.replace(entry.target_role.as_str()).filter(|&p| entry.target_role.as_str() <= p) {
-        return Err(ser_err(format!("{} TUF snapshot entry for target role {:?}", if entry.target_role.as_str() == p { "duplicate" } else { "out-of-order" }, entry.target_role)));
-      }
+      check_strictly_sorted(&mut prev, entry.target_role.as_str(), |kind, cur| format!("{kind} TUF snapshot entry for target role {cur:?}"))?;
     }
     Ok(())
   }
@@ -175,20 +216,9 @@ impl SnapshotMeta {
     for entry in &body.entries {
       h.update_len_prefixed(entry.target_role.as_bytes());
       h.update(&entry.version.to_le_bytes());
-      match entry.length {
-        Some(len) => {
-          h.update(&[1]);
-          h.update(&len.to_le_bytes());
-        }
-        None => h.update(&[0]),
-      }
-      match &entry.blake3 {
-        Some(digest) => {
-          h.update(&[1]);
-          h.update(digest.as_bytes());
-        }
-        None => h.update(&[0]),
-      }
+      let len_bytes = entry.length.map(u64::to_le_bytes);
+      hash_opt_bytes(&mut h, len_bytes.as_ref().map(|b| b.as_slice()));
+      hash_opt_bytes(&mut h, entry.blake3.as_ref().map(|d| d.as_bytes().as_slice()));
     }
     h.finalize()
   }
@@ -291,13 +321,7 @@ impl VerifiedSnapshot {
     match raw_target_bytes {
       Some(bytes) => {
         if let Some(expected_len) = entry.length {
-          let actual_len = bytes.len() as u64;
-          if actual_len != expected_len {
-            return Err(match usize::try_from(expected_len) {
-              Ok(expected) => IntegrityError::InvalidLength { kind: "TUF target role metadata", expected, actual: bytes.len() },
-              Err(_) => IntegrityError::PolicyViolation(format!("TUF target role {target_role:?} length mismatch: expected {expected_len} bytes, got {actual_len}")),
-            });
-          }
+          check_u64_len(expected_len, bytes.len(), "TUF target role metadata", "TUF target role", target_role)?;
         }
         if let Some(expected_digest) = entry.blake3 {
           let actual_digest = blake3_hash(bytes);
@@ -367,34 +391,115 @@ impl VerifiedSnapshot {
     let payload = TargetsMeta::signing_payload(signed.version, &signed.body);
     let has_target_delegations = (store.delegated_roles_mask & KeyRoles::TARGETS.bits()) != 0;
     let mut seen_keys = FxHashSet::with_capacity_and_hasher(signed.signatures.len(), Default::default());
-    let mut signer_key_ids = Vec::with_capacity(signed.signatures.len().min(threshold));
+    let mut candidates = Vec::with_capacity(signed.signatures.len());
+    let mut signer_bits = FxHashMap::with_capacity_and_hasher(signed.signatures.len(), Default::default());
     let mut single_err: Option<IntegrityError> = None;
 
     for sig in &signed.signatures {
       if !seen_keys.insert(sig.key_id) {
         continue;
       }
-      let pk_res = if !has_target_delegations || signed.body.targets.is_empty() {
-        store.resolve_slot(&sig.key_id, Some(now_unix_secs), Some(KeyRoles::TARGETS))
-      } else {
-        let mut resolved = store.resolve_slot(&sig.key_id, Some(now_unix_secs), Some(KeyRoles::TARGETS));
-        if resolved.is_ok() {
-          for target in &signed.body.targets {
-            if let Err(err) = store.resolve_key_for_role_and_path_at(&sig.key_id, KeyRoles::TARGETS, &target.path, now_unix_secs) {
-              resolved = Err(err);
-              break;
-            }
-          }
-        }
-        resolved
-      };
-      match pk_res.and_then(|pk| pk.verify_strict(payload.as_bytes(), &sig.signature, TUF_TARGETS_CONTEXT)) {
-        Ok(()) => {
-          signer_key_ids.push(sig.key_id);
+      match store.resolve_slot(&sig.key_id, Some(now_unix_secs), Some(KeyRoles::TARGETS)) {
+        Ok(pk) => {
+          let bit = 1u64 << candidates.len();
+          signer_bits.insert(sig.key_id, bit);
+          candidates.push((sig.key_id, pk, &sig.signature));
         }
         Err(err) => {
           if single_err.is_none() {
             single_err = Some(err);
+          }
+        }
+      }
+    }
+
+    let mut eligible_mask = if candidates.len() == 64 { u64::MAX } else { (1u64 << candidates.len()) - 1 };
+
+    if has_target_delegations && eligible_mask != 0 {
+      let target_rules: Vec<(&PathDelegation, u64)> = store.delegations.iter().filter(|d| d.roles.contains(KeyRoles::TARGETS)).map(|d| (d, delegation_signer_mask(d, &signer_bits))).collect();
+
+      let named_rule = store.delegation(target_role).filter(|d| d.roles.contains(KeyRoles::TARGETS));
+      if let Some(rule) = named_rule {
+        let named_mask = delegation_signer_mask(rule, &signer_bits);
+        let dropped = eligible_mask & !named_mask;
+        if dropped != 0 && candidates.len() == 1 && single_err.is_none() {
+          let path = signed.body.targets.first().map_or_else(String::new, |t| t.path.clone());
+          single_err = Some(IntegrityError::UnauthorizedTargetPath { key_id: candidates[0].0, role: KeyRoles::TARGETS, target_path: path });
+        }
+        eligible_mask &= named_mask;
+      }
+
+      if signed.body.targets.is_empty() {
+        if named_rule.is_none() {
+          let any_mask = target_rules.iter().fold(0u64, |acc, &(_, m)| acc | m);
+          let dropped = eligible_mask & !any_mask;
+          if dropped != 0 && candidates.len() == 1 && single_err.is_none() {
+            single_err = Some(IntegrityError::UnauthorizedTargetPath { key_id: candidates[0].0, role: KeyRoles::TARGETS, target_path: String::new() });
+          }
+          eligible_mask &= any_mask;
+        }
+      } else {
+        for target in &signed.body.targets {
+          if eligible_mask == 0 {
+            break;
+          }
+          let mut target_hash_hex: Option<[u8; 64]> = None;
+          if let Some(rule) = named_rule {
+            let matched = if rule.uses_hash_prefixes() {
+              let hex_buf = target_hash_hex.get_or_insert_with(|| target_path_hash_hex(&target.path));
+              rule.matches_normalized_path_with_hash(&target.path, core::str::from_utf8(hex_buf).ok())
+            } else {
+              rule.matches_normalized_path(&target.path)
+            };
+            if !matched {
+              if candidates.len() == 1 && single_err.is_none() {
+                single_err = Some(IntegrityError::UnauthorizedTargetPath { key_id: candidates[0].0, role: KeyRoles::TARGETS, target_path: target.path.clone() });
+              }
+              eligible_mask = 0;
+              break;
+            }
+          }
+          let mut authorized_for_t = 0u64;
+          let mut terminated_for_t = 0u64;
+          for &(rule, rule_mask) in &target_rules {
+            let undecided = eligible_mask & !authorized_for_t & !terminated_for_t;
+            if undecided == 0 {
+              break;
+            }
+            let matched = if rule.uses_hash_prefixes() {
+              let hex_buf = target_hash_hex.get_or_insert_with(|| target_path_hash_hex(&target.path));
+              rule.matches_normalized_path_with_hash(&target.path, core::str::from_utf8(hex_buf).ok())
+            } else {
+              rule.matches_normalized_path(&target.path)
+            };
+            if matched {
+              authorized_for_t |= undecided & rule_mask;
+              if rule.terminating {
+                terminated_for_t |= undecided & !rule_mask;
+              }
+            }
+          }
+          let dropped = eligible_mask & !authorized_for_t;
+          if dropped != 0 && candidates.len() == 1 && single_err.is_none() {
+            single_err = Some(IntegrityError::UnauthorizedTargetPath { key_id: candidates[0].0, role: KeyRoles::TARGETS, target_path: target.path.clone() });
+          }
+          eligible_mask &= authorized_for_t;
+        }
+      }
+    }
+
+    let mut signer_key_ids = Vec::with_capacity(candidates.len().min(threshold));
+    if eligible_mask != 0 {
+      for (idx, &(key_id, pk, signature)) in candidates.iter().enumerate() {
+        if (eligible_mask & (1u64 << idx)) == 0 {
+          continue;
+        }
+        match pk.verify_strict(payload.as_bytes(), signature, TUF_TARGETS_CONTEXT) {
+          Ok(()) => signer_key_ids.push(key_id),
+          Err(err) => {
+            if single_err.is_none() {
+              single_err = Some(err);
+            }
           }
         }
       }
@@ -457,13 +562,7 @@ impl TargetEntry {
   /// Verifies `artifact_bytes` against this entry's exact length, BLAKE3 digest, and optional
   /// SHA-256 digest in constant time.
   pub fn verify_bytes(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
-    let actual_len = artifact_bytes.len() as u64;
-    if actual_len != self.length {
-      return Err(match usize::try_from(self.length) {
-        Ok(expected) => IntegrityError::InvalidLength { kind: "TUF target artifact", expected, actual: artifact_bytes.len() },
-        Err(_) => IntegrityError::PolicyViolation(format!("TUF target {:?} length mismatch: expected {} bytes, got {actual_len}", self.path, self.length)),
-      });
-    }
+    check_u64_len(self.length, artifact_bytes.len(), "TUF target artifact", "TUF target", &self.path)?;
     let actual_blake3 = blake3_hash(artifact_bytes);
     if !constant_time_eq_32(actual_blake3.as_bytes(), self.blake3.as_bytes()) {
       return Err(IntegrityError::DigestMismatch { label: format!("TUF target {:?}", self.path), expected: self.blake3, actual: actual_blake3 });
@@ -546,9 +645,7 @@ impl SignedTargetsMeta {
     check_limit(self.signatures.len(), Self::MAX_SIGNATURES, "TUF targets signatures")?;
     let mut prev: Option<Blake3Hash> = None;
     for sig in &self.signatures {
-      if let Some(p) = prev.replace(sig.key_id).filter(|&p| sig.key_id <= p) {
-        return Err(ser_err(format!("{} TUF targets signature for ML-DSA-65 key {}", if sig.key_id == p { "duplicate" } else { "out-of-order" }, sig.key_id)));
-      }
+      check_strictly_sorted(&mut prev, sig.key_id, |kind, cur| format!("{kind} TUF targets signature for ML-DSA-65 key {cur}"))?;
     }
     Ok(())
   }
@@ -602,9 +699,7 @@ impl TargetsMeta {
       if norm.as_ref() != target.path.as_str() {
         return Err(ser_err(format!("non-canonical TUF target path {:?}", target.path)));
       }
-      if let Some(p) = prev.replace(target.path.as_str()).filter(|&p| target.path.as_str() <= p) {
-        return Err(ser_err(format!("{} TUF target entry for path {:?}", if target.path.as_str() == p { "duplicate" } else { "out-of-order" }, target.path)));
-      }
+      check_strictly_sorted(&mut prev, target.path.as_str(), |kind, cur| format!("{kind} TUF target entry for path {cur:?}"))?;
     }
     Ok(())
   }
@@ -623,13 +718,7 @@ impl TargetsMeta {
       h.update_len_prefixed(target.path.as_bytes());
       h.update(&target.length.to_le_bytes());
       h.update(target.blake3.as_bytes());
-      match &target.sha256 {
-        Some(digest) => {
-          h.update(&[1]);
-          h.update(digest);
-        }
-        None => h.update(&[0]),
-      }
+      hash_opt_bytes(&mut h, target.sha256.as_ref().map(|d| d.as_slice()));
     }
     h.finalize()
   }
@@ -748,6 +837,63 @@ impl VerifiedTargets {
       self.targets.get(normalized.as_ref()).ok_or_else(|| IntegrityError::PolicyViolation(format!("target path {:?} is not listed in verified TUF targets role {:?}", normalized, self.role)))?;
     entry.verify_bytes(artifact_bytes)?;
     Ok(entry)
+  }
+}
+
+/// Caching verifier for TUF Targets roles scoped to an immutable [`TrustStore`],
+/// [`VerifiedSnapshot`], and verification timestamp, providing O(1) cached role lookups without
+/// redundant postcard decoding, delegation evaluation, or ML-DSA-65 signature verification.
+#[derive(Debug)]
+pub struct TufTargetsVerifier<'a> {
+  store: &'a TrustStore,
+  snapshot: &'a VerifiedSnapshot,
+  now_unix_secs: u64,
+  verified_roles: FxHashMap<String, VerifiedTargets>,
+}
+
+impl<'a> TufTargetsVerifier<'a> {
+  #[must_use]
+  pub fn new(store: &'a TrustStore, snapshot: &'a VerifiedSnapshot, now_unix_secs: u64) -> Self {
+    Self { store, snapshot, now_unix_secs, verified_roles: FxHashMap::default() }
+  }
+
+  /// Verifies (or returns the cached verified handle for) top-level `"targets"` metadata.
+  pub fn verify_targets(&mut self, targets_bytes: &[u8], threshold: usize) -> Result<&VerifiedTargets, IntegrityError> {
+    self.verify_role(TUF_TARGETS_ROLE, targets_bytes, threshold)
+  }
+
+  /// Verifies (or returns the cached verified handle for) `target_role` metadata in O(1) on cache hit.
+  pub fn verify_role(&mut self, target_role: &str, targets_bytes: &[u8], threshold: usize) -> Result<&VerifiedTargets, IntegrityError> {
+    if threshold == 0 || threshold > SignedTargetsMeta::MAX_SIGNATURES {
+      return Err(IntegrityError::PolicyViolation(format!("TUF targets threshold {threshold} must be within 1..={}", SignedTargetsMeta::MAX_SIGNATURES)));
+    }
+    let cache_hit = self.verified_roles.get(target_role).is_some_and(|cached| {
+      let digest = blake3_hash(targets_bytes);
+      constant_time_eq_32(digest.as_bytes(), cached.targets_blake3.as_bytes()) && cached.signer_key_ids.len() >= threshold
+    });
+    if !cache_hit {
+      let verified = self.snapshot.verify_targets_for_role_at(self.store, target_role, targets_bytes, threshold, self.now_unix_secs)?;
+      self.verified_roles.insert(target_role.to_owned(), verified);
+    }
+    self.verified_roles.get(target_role).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {target_role:?} missing from verifier cache")))
+  }
+
+  /// O(1) lookup of an already-verified role in this verifier's cache.
+  #[inline]
+  #[must_use]
+  pub fn get_role(&self, target_role: &str) -> Option<&VerifiedTargets> {
+    self.verified_roles.get(target_role)
+  }
+
+  #[must_use]
+  pub fn cached_roles_len(&self) -> usize {
+    self.verified_roles.len()
+  }
+
+  /// O(1) lookup and constant-time verification of `artifact_bytes` against a cached verified role.
+  pub fn verify_target_bytes(&self, target_role: &str, target_path: &str, artifact_bytes: &[u8]) -> Result<&TargetEntry, IntegrityError> {
+    let role = self.verified_roles.get(target_role).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {target_role:?} has not been verified")))?;
+    role.verify_target_bytes(target_path, artifact_bytes)
   }
 }
 
@@ -979,34 +1125,6 @@ impl_seq_seed!(
 );
 
 #[derive(Clone, Copy)]
-struct SortedSnapshotEntriesSeed<'a>(&'a ErrorSlot);
-impl_seq_seed!(
-  SortedSnapshotEntriesSeed<'_> => Vec<SnapshotEntry>,
-  expecting: "canonically sorted TUF snapshot entries",
-  de: |s, d| d.deserialize_seq(s),
-  visit_seq: |s, seq| {
-    if let Some(h) = seq.size_hint() {
-      slot_check(Some(s.0), check_limit(h, SnapshotMeta::MAX_ENTRIES, "TUF snapshot entries"))?;
-    }
-    let mut out: Vec<SnapshotEntry> = Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(SnapshotMeta::MAX_ENTRIES).min(1024)));
-    while let Some(entry) = seq.next_element_seed(SnapshotEntrySeed(s.0))? {
-      if out.len() >= SnapshotMeta::MAX_ENTRIES {
-        let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-        return slot_check(Some(s.0), Err(IntegrityError::LimitExceeded { kind: "TUF snapshot entries", limit: SnapshotMeta::MAX_ENTRIES, actual }));
-      }
-      if let Some(prev) = out.last()
-        && entry.target_role <= prev.target_role
-      {
-        let kind = if entry.target_role == prev.target_role { "duplicate" } else { "out-of-order" };
-        return slot_check(Some(s.0), Err(ser_err(format!("{kind} TUF snapshot entry for target role {:?}", entry.target_role))));
-      }
-      out.push(entry);
-    }
-    Ok(out)
-  }
-);
-
-#[derive(Clone, Copy)]
 struct SnapshotMetaSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
   SnapshotMetaSeed<'_> => SnapshotMeta,
@@ -1016,7 +1134,17 @@ impl_seq_seed!(
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     slot_check(Some(s.0), validate_positive_version(version, TUF_SNAPSHOT_LABEL))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
-    let entries = seq.next_element_seed(SortedSnapshotEntriesSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let entries = seq
+      .next_element_seed(sorted_seq_seed(
+        SnapshotMeta::MAX_ENTRIES,
+        "TUF snapshot entries",
+        None,
+        s.0,
+        SnapshotEntrySeed(s.0),
+        |a, b| a.target_role.cmp(&b.target_role),
+        |kind, entry| format!("{kind} TUF snapshot entry for target role {:?}", entry.target_role),
+      ))?
+      .ok_or_else(|| de::Error::invalid_length(2, &s))?;
     Ok(SnapshotMeta { version, expires_at, entries })
   }
 );
@@ -1100,34 +1228,6 @@ impl_seq_seed!(
 );
 
 #[derive(Clone, Copy)]
-struct SortedTargetEntriesSeed<'a>(&'a ErrorSlot);
-impl_seq_seed!(
-  SortedTargetEntriesSeed<'_> => Vec<TargetEntry>,
-  expecting: "canonically sorted TUF target entries",
-  de: |s, d| d.deserialize_seq(s),
-  visit_seq: |s, seq| {
-    if let Some(h) = seq.size_hint() {
-      slot_check(Some(s.0), check_limit(h, TargetsMeta::MAX_TARGETS, "TUF targets entries"))?;
-    }
-    let mut out: Vec<TargetEntry> = Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(TargetsMeta::MAX_TARGETS).min(1024)));
-    while let Some(entry) = seq.next_element_seed(TargetEntrySeed(s.0))? {
-      if out.len() >= TargetsMeta::MAX_TARGETS {
-        let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-        return slot_check(Some(s.0), Err(IntegrityError::LimitExceeded { kind: "TUF targets entries", limit: TargetsMeta::MAX_TARGETS, actual }));
-      }
-      if let Some(prev) = out.last()
-        && entry.path <= prev.path
-      {
-        let kind = if entry.path == prev.path { "duplicate" } else { "out-of-order" };
-        return slot_check(Some(s.0), Err(ser_err(format!("{kind} TUF target entry for path {:?}", entry.path))));
-      }
-      out.push(entry);
-    }
-    Ok(out)
-  }
-);
-
-#[derive(Clone, Copy)]
 struct TargetsMetaSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
   TargetsMetaSeed<'_> => TargetsMeta,
@@ -1141,7 +1241,17 @@ impl_seq_seed!(
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
     slot_check(Some(s.0), validate_positive_version(version, TUF_TARGETS_LABEL))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
-    let targets = seq.next_element_seed(SortedTargetEntriesSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    let targets = seq
+      .next_element_seed(sorted_seq_seed(
+        TargetsMeta::MAX_TARGETS,
+        "TUF targets entries",
+        None,
+        s.0,
+        TargetEntrySeed(s.0),
+        |a, b| a.path.cmp(&b.path),
+        |kind, entry| format!("{kind} TUF target entry for path {:?}", entry.path),
+      ))?
+      .ok_or_else(|| de::Error::invalid_length(3, &s))?;
     Ok(TargetsMeta { role, version, expires_at, targets })
   }
 );
@@ -1160,37 +1270,6 @@ impl_seq_seed!(
 );
 
 #[derive(Clone, Copy)]
-struct SortedTargetsSignaturesSeed<'a>(&'a ErrorSlot);
-impl_seq_seed!(
-  SortedTargetsSignaturesSeed<'_> => Vec<TargetsSignature>,
-  expecting: "canonically sorted TUF targets signatures",
-  de: |s, d| d.deserialize_seq(s),
-  visit_seq: |s, seq| {
-    if let Some(h) = seq.size_hint() {
-      slot_check(Some(s.0), check_limit(h, SignedTargetsMeta::MAX_SIGNATURES, "TUF targets signatures"))?;
-    }
-    let mut out: Vec<TargetsSignature> = Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(SignedTargetsMeta::MAX_SIGNATURES)));
-    while let Some(sig) = seq.next_element_seed(TargetsSignatureSeed(s.0))? {
-      if out.len() >= SignedTargetsMeta::MAX_SIGNATURES {
-        let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-        return slot_check(Some(s.0), Err(IntegrityError::LimitExceeded { kind: "TUF targets signatures", limit: SignedTargetsMeta::MAX_SIGNATURES, actual }));
-      }
-      if let Some(prev) = out.last()
-        && sig.key_id <= prev.key_id
-      {
-        let kind = if sig.key_id == prev.key_id { "duplicate" } else { "out-of-order" };
-        return slot_check(Some(s.0), Err(ser_err(format!("{kind} TUF targets signature for ML-DSA-65 key {}", sig.key_id))));
-      }
-      out.push(sig);
-    }
-    if out.is_empty() {
-      return slot_check(Some(s.0), Err(ser_err("TUF targets metadata must contain at least one signature")));
-    }
-    Ok(out)
-  }
-);
-
-#[derive(Clone, Copy)]
 struct SignedTargetsMetaSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
   SignedTargetsMetaSeed<'_> => SignedTargetsMeta,
@@ -1200,7 +1279,17 @@ impl_seq_seed!(
     let version: u16 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     slot_check(Some(s.0), check_version(version, TUF_TARGETS_VERSION, TUF_TARGETS_LABEL))?;
     let body = seq.next_element_seed(TargetsMetaSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
-    let signatures = seq.next_element_seed(SortedTargetsSignaturesSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let signatures = seq
+      .next_element_seed(sorted_seq_seed(
+        SignedTargetsMeta::MAX_SIGNATURES,
+        "TUF targets signatures",
+        Some("TUF targets metadata must contain at least one signature"),
+        s.0,
+        TargetsSignatureSeed(s.0),
+        |a, b| a.key_id.cmp(&b.key_id),
+        |kind, sig| format!("{kind} TUF targets signature for ML-DSA-65 key {}", sig.key_id),
+      ))?
+      .ok_or_else(|| de::Error::invalid_length(2, &s))?;
     Ok(SignedTargetsMeta { version, body, signatures })
   }
 );

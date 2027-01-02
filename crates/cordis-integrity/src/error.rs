@@ -68,6 +68,11 @@ pub enum IntegrityError {
   TrustStoreRootLockout {
     version: u64,
   },
+  TrustStoreRootThresholdNotMet {
+    version: u64,
+    threshold: usize,
+    valid_signatures: usize,
+  },
   TrustStoreExpired {
     version: u64,
     expires_at: u64,
@@ -210,6 +215,9 @@ impl_display_error!(IntegrityError, |s, f| match s {
     write!(f, "trust store root rotation update version {version} signed by {old_key_id} requires an incoming root counter-signature")
   }
   Self::TrustStoreRootLockout { version } => write!(f, "trust store update version {version} leaves zero active, currently valid ROOT keys"),
+  Self::TrustStoreRootThresholdNotMet { version, threshold, valid_signatures } => {
+    write!(f, "trust store update version {version} root signature threshold not met: required {threshold}, got {valid_signatures}")
+  }
   Self::TrustStoreExpired { version, expires_at, now } => write!(f, "trust store update version {version} is expired: expires_at {expires_at}, now {now}"),
   Self::TimestampExpired { version, expires_at, now } => write!(f, "TUF timestamp metadata version {version} is expired: expires_at {expires_at}, now {now}"),
   Self::TimestampRollback { current_version, incoming_version } => {
@@ -309,6 +317,10 @@ impl ErrorSlot {
   }
   fn take(&self) -> Option<IntegrityError> {
     self.err.borrow_mut().take()
+  }
+  #[cfg(feature = "pqc")]
+  pub(crate) fn has_err(&self) -> bool {
+    self.err.borrow().is_some()
   }
   pub(crate) fn resolve<T>(&self, res: Result<T, crate::codec::PostcardDecodeError>, bytes_kind: &'static str, label: &str) -> Result<T, IntegrityError> {
     res.map_err(|err| self.take().unwrap_or_else(|| map_decode_err(err, bytes_kind, label)))
@@ -437,6 +449,83 @@ where
   S: Copy + for<'de> serde::de::DeserializeSeed<'de, Value = T>,
 {
   BoundedSeqSeed { max, kind, err, elem }
+}
+#[cfg(feature = "pqc")]
+pub(crate) fn check_strictly_sorted<K: Ord>(prev: &mut Option<K>, cur: K, err_msg: impl FnOnce(&'static str, &K) -> String) -> Result<(), IntegrityError> {
+  if let Some(p) = prev.as_ref()
+    && cur <= *p
+  {
+    return Err(ser_err(err_msg(if cur == *p { "duplicate" } else { "out-of-order" }, &cur)));
+  }
+  *prev = Some(cur);
+  Ok(())
+}
+#[cfg(feature = "pqc")]
+struct SortedSeqSeed<'a, S, T> {
+  max: usize,
+  kind: &'static str,
+  empty_err: Option<&'static str>,
+  err: &'a ErrorSlot,
+  elem: S,
+  cmp: fn(&T, &T) -> core::cmp::Ordering,
+  order_err: fn(&'static str, &T) -> String,
+}
+#[cfg(feature = "pqc")]
+impl<S: Copy, T> Clone for SortedSeqSeed<'_, S, T> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+#[cfg(feature = "pqc")]
+impl<S: Copy, T> Copy for SortedSeqSeed<'_, S, T> {}
+#[cfg(feature = "pqc")]
+impl<'de, S: Copy + serde::de::DeserializeSeed<'de, Value = T>, T> serde::de::Visitor<'de> for SortedSeqSeed<'_, S, T> {
+  type Value = Vec<T>;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "canonically sorted {}", self.kind)
+  }
+  fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    if let Some(h) = seq.size_hint() {
+      slot_check(Some(self.err), check_limit(h, self.max, self.kind))?;
+    }
+    let mut out: Vec<T> = Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.max).min(1024)));
+    while let Some(item) = seq.next_element_seed(self.elem)? {
+      if out.len() >= self.max {
+        let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
+        return slot_check(Some(self.err), Err(IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual }));
+      }
+      if let Some(prev) = out.last() {
+        let ord = (self.cmp)(&item, prev);
+        if ord != core::cmp::Ordering::Greater {
+          let dup = if ord == core::cmp::Ordering::Equal { "duplicate" } else { "out-of-order" };
+          return slot_check(Some(self.err), Err(ser_err((self.order_err)(dup, &item))));
+        }
+      }
+      out.push(item);
+    }
+    if out.is_empty()
+      && let Some(msg) = self.empty_err
+    {
+      return slot_check(Some(self.err), Err(ser_err(msg)));
+    }
+    Ok(out)
+  }
+}
+#[cfg(feature = "pqc")]
+impl<'de, S: Copy + serde::de::DeserializeSeed<'de, Value = T>, T> serde::de::DeserializeSeed<'de> for SortedSeqSeed<'_, S, T> {
+  type Value = Vec<T>;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_seq(self)
+  }
+}
+#[cfg(feature = "pqc")]
+pub(crate) fn sorted_seq_seed<'a, T, S>(
+  max: usize, kind: &'static str, empty_err: Option<&'static str>, err: &'a ErrorSlot, elem: S, cmp: fn(&T, &T) -> core::cmp::Ordering, order_err: fn(&'static str, &T) -> String,
+) -> impl for<'de> serde::de::DeserializeSeed<'de, Value = Vec<T>> + Copy + use<'a, T, S>
+where
+  S: Copy + for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+  SortedSeqSeed { max, kind, empty_err, err, elem, cmp, order_err }
 }
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<Vec<T>, D::Error> {
   serde::de::DeserializeSeed::deserialize(BoundedSeqSeed { max, kind, err: None, elem: core::marker::PhantomData::<T> }, d)

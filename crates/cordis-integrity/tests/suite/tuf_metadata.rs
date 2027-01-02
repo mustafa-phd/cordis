@@ -1,8 +1,9 @@
 use crate::common::kp;
 use cordis_integrity::codec::encode_postcard;
 use cordis_integrity::{
-  Blake3Hash, IntegrityError, KeyRoles, MlDsa65Keypair, PathDelegation, SignedEnvelope, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION,
-  TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsMeta, TargetsSignature, TimestampMeta, TrustStore, TufMetadataState, blake3_hash, sha256_bytes,
+  Blake3Hash, IntegrityError, KeyRoles, MlDsa65Keypair, PathDelegation, RootCounterSignature, SignedEnvelope, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta,
+  TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsMeta, TargetsSignature, TimestampMeta, TrustStore, TrustStoreUpdate, TufMetadataState,
+  TufTargetsVerifier, blake3_hash, sha256_bytes,
 };
 
 fn build_tuf_store(ts_kp: &MlDsa65Keypair, snap_kp: &MlDsa65Keypair) -> TrustStore {
@@ -713,4 +714,250 @@ fn tuf_targets_canonical_bounded_postcard_decoding_rejects_malformed_inputs() {
     signatures: vec![valid.signatures[0].clone()],
   };
   assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&non_canon_path).unwrap()), Err(IntegrityError::Serialization(m)) if m.contains("non-canonical")));
+}
+
+#[test]
+fn root_threshold_m_of_n_verification_duplicate_rejection_and_wire_binding() {
+  let (r1, r2, r3, op) = (kp(240), kp(241), kp(242), kp(243));
+  let mut store = TrustStore::new();
+  assert_eq!(store.root_threshold(), 1);
+  assert!(matches!(store.set_root_threshold(0), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(store.set_root_threshold(TrustStore::DEFAULT_MAX_ROOT_SIGNATURES + 1), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(TrustStore::new().with_root_threshold(0), Err(IntegrityError::PolicyViolation(_))));
+
+  store.insert_with_window_and_roles(r1.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(r2.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(r3.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.set_root_threshold(2).unwrap();
+  assert_eq!(store.root_threshold(), 2);
+
+  // Wire round-trip preserves root_threshold in postcard and JSON, and digest binds root_threshold.
+  let wire = store.to_postcard().unwrap();
+  let rt = TrustStore::from_postcard(&wire).unwrap();
+  assert_eq!(rt, store);
+  assert_eq!(rt.root_threshold(), 2);
+  let json_rt: TrustStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+  assert_eq!(json_rt.root_threshold(), 2);
+  let store_t1 = store.clone().with_root_threshold(1).unwrap();
+  assert_ne!(store.digest(b"dom"), store_t1.digest(b"dom"));
+
+  // Next store adds an operational key while keeping threshold 2.
+  let mut next = store.clone();
+  let op_id = next.insert_with_roles(op.public_key().clone(), KeyRoles::OPERATIONAL).unwrap();
+
+  // Insufficient threshold (1-of-3 when threshold is 2) fails.
+  let single = TrustStoreUpdate::sign_deterministic(r1.secret_key(), 1, 5_000, next.clone()).unwrap();
+  assert_eq!(store.verify_signed_update_at(&single, 1_000), Err(IntegrityError::TrustStoreRootThresholdNotMet { version: 1, threshold: 2, valid_signatures: 1 }));
+
+  // Duplicate key IDs are rejected by signing APIs.
+  assert!(matches!(TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r1.secret_key()], 1, 5_000, next.clone()), Err(IntegrityError::PolicyViolation(_))));
+  let mut dup_attempt = single.clone();
+  assert!(matches!(TrustStoreUpdate::add_signature_deterministic(&mut dup_attempt, r1.secret_key()), Err(IntegrityError::PolicyViolation(_))));
+
+  // Crafted in-memory duplicate key_id in additional_signatures cannot count twice toward threshold.
+  let mut crafted_dup = single.clone();
+  crafted_dup.body.additional_signatures.push(RootCounterSignature { key_id: single.key_id, signature: single.signature.clone() });
+  assert_eq!(store.verify_signed_update_at(&crafted_dup, 1_000), Err(IntegrityError::TrustStoreRootThresholdNotMet { version: 1, threshold: 2, valid_signatures: 1 }));
+  // Wire decoding also rejects duplicate primary key_id in additional_signatures.
+  let crafted_wire = crafted_dup.to_postcard().unwrap();
+  assert!(matches!(TrustStoreUpdate::from_postcard(&crafted_wire), Err(IntegrityError::Serialization(m)) if m.contains("duplicate")));
+
+  // 2-of-3 distinct valid root keys pass via add_signature_deterministic and postcard round-trip.
+  let mut two_of_three = single;
+  TrustStoreUpdate::add_signature_deterministic(&mut two_of_three, r2.secret_key()).unwrap();
+  let u_wire = two_of_three.to_postcard().unwrap();
+  let u_rt = TrustStoreUpdate::from_postcard(&u_wire).unwrap();
+  assert_eq!(u_rt, two_of_three);
+  assert!(store.apply_signed_update_at(&u_rt, 1_000).is_ok());
+  assert_eq!(store.version(), 1);
+  assert_eq!(store.root_threshold(), 2);
+  assert!(store.contains(&op_id));
+
+  // Revoking one signer leaves only 1 valid signature on a 2-of-3 update -> rejected.
+  let mut next_v2 = store.clone();
+  next_v2.revoke(r3.public_key().key_id());
+  let u_v2_bad = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r3.secret_key()], 2, 5_000, next_v2.clone()).unwrap();
+  let mut store_with_r3_rev = store.clone();
+  store_with_r3_rev.revoke(r3.public_key().key_id());
+  assert_eq!(store_with_r3_rev.verify_signed_update_at(&u_v2_bad, 1_000), Err(IntegrityError::TrustStoreRootThresholdNotMet { version: 2, threshold: 2, valid_signatures: 1 }));
+}
+
+#[test]
+fn root_threshold_m_of_n_rotation_upgrade_lockout_and_chain() {
+  let (r1, r2, r3, r4, r5) = (kp(244), kp(245), kp(246), kp(247), kp(248));
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(r1.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+
+  // 1. Upgrade threshold 1 -> 2 while adding r2 and r3: requires both old (1) and new (2) thresholds.
+  let mut v1_store = TrustStore::new().with_root_threshold(2).unwrap();
+  for k in [&r1, &r2, &r3] {
+    v1_store.insert_with_window_and_roles(k.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  }
+  let v1_only_r1 = TrustStoreUpdate::sign_deterministic(r1.secret_key(), 1, 5_000, v1_store.clone()).unwrap();
+  assert_eq!(store.verify_signed_update_at(&v1_only_r1, 1_000), Err(IntegrityError::TrustStoreRootThresholdNotMet { version: 1, threshold: 2, valid_signatures: 1 }));
+
+  let v1_ok = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key()], 1, 5_000, v1_store).unwrap();
+  assert!(store.apply_signed_update_at(&v1_ok, 1_000).is_ok());
+  assert_eq!(store.root_threshold(), 2);
+
+  // 2. Root lockout rejected when incoming store has fewer active valid roots than root_threshold.
+  let mut lockout_store = TrustStore::new().with_root_threshold(3).unwrap();
+  lockout_store.insert_with_window_and_roles(r1.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  lockout_store.insert_with_window_and_roles(r2.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  let lockout_u = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key()], 2, 5_000, lockout_store).unwrap();
+  assert_eq!(store.verify_signed_update_at(&lockout_u, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 2 }));
+
+  // 3. Full root replacement {r1, r2, r3} (2-of-3) -> {r4, r5} (2-of-2):
+  //    Requires >=2 signatures from old roots AND >=2 signatures from new roots.
+  let mut v2_store = TrustStore::new().with_root_threshold(2).unwrap();
+  v2_store.insert_with_window_and_roles(r4.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  v2_store.insert_with_window_and_roles(r5.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+
+  let v2_missing_new = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key(), r4.secret_key()], 2, 5_000, v2_store.clone()).unwrap();
+  assert_eq!(store.verify_signed_update_at(&v2_missing_new, 1_000), Err(IntegrityError::TrustStoreRootThresholdNotMet { version: 2, threshold: 2, valid_signatures: 1 }));
+
+  let v2_ok = TrustStoreUpdate::sign_multi_deterministic(&[r1.secret_key(), r2.secret_key(), r4.secret_key(), r5.secret_key()], 2, 5_000, v2_store.clone()).unwrap();
+  let v2_wire = v2_ok.to_postcard().unwrap();
+  let v2_rt = TrustStoreUpdate::from_postcard(&v2_wire).unwrap();
+
+  // 4. Chain verification applies v1 -> v2 atomically from a fresh v0 store.
+  let mut chain_store = TrustStore::new();
+  chain_store.insert_with_window_and_roles(r1.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  assert!(chain_store.apply_signed_update_chain_at(&[v1_ok, v2_rt], 1_000).is_ok());
+  assert_eq!(chain_store.version(), 2);
+  assert_eq!(chain_store.root_threshold(), 2);
+  assert!(chain_store.contains(&r4.public_key().key_id()));
+  assert!(chain_store.contains(&r5.public_key().key_id()));
+  assert!(!chain_store.contains(&r1.public_key().key_id()));
+}
+
+#[test]
+fn tuf_targets_delegation_closes_empty_targets_named_role_and_terminating_bypasses() {
+  let (ts_kp, snap_kp, sec_kp, acme_kp, fallback_kp, rogue_kp) = (kp(249), kp(250), kp(251), kp(252), kp(253), kp(254));
+  let mut store = build_full_tuf_store(&ts_kp, &snap_kp, &[&sec_kp, &acme_kp, &fallback_kp, &rogue_kp]);
+  let (sec_id, acme_id, fallback_id, rogue_id) = (sec_kp.public_key().key_id(), acme_kp.public_key().key_id(), fallback_kp.public_key().key_id(), rogue_kp.public_key().key_id());
+
+  // Ordered delegations:
+  // 1. Terminating critical rule for sec_id only.
+  // 2. Named non-terminating rule "acme-role" for acme_id on plugins/acme/*.
+  // 3. Broad fallback rule for fallback_id on **.
+  // Note: rogue_id has KeyRoles::TARGETS in store, but is NOT in any delegation.
+  store.add_delegation(PathDelegation::new("critical-role", KeyRoles::TARGETS, vec![sec_id], vec!["plugins/acme/critical/*".into()], true).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("acme-role", KeyRoles::TARGETS, vec![acme_id], vec!["plugins/acme/*".into()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("fallback-role", KeyRoles::TARGETS, vec![fallback_id], vec!["**".into()], false).unwrap()).unwrap();
+  assert!(store.delegation("acme-role").is_some());
+  assert!(store.delegation("missing-role").is_none());
+
+  let state = TufMetadataState::new();
+
+  // 1. Empty targets bypass: rogue_id (undelegated) cannot sign an empty TargetsMeta!
+  let empty_rogue = TargetsMeta::sign_deterministic(rogue_kp.secret_key(), TargetsMeta::new_for_role("unmatched-role", 1, 5_000, vec![]).unwrap()).unwrap().to_postcard().unwrap();
+  let (ts_1, snap_1) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("unmatched-role", 1, Some(empty_rogue.len() as u64), Some(blake3_hash(&empty_rogue))).unwrap()]);
+  let vs_1 = state.verify_at(&store, &ts_1, &snap_1, 1_000).unwrap();
+  assert!(matches!(
+    vs_1.verify_targets_for_role_at(&store, "unmatched-role", &empty_rogue, 1, 1_000),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id, role, .. }) if key_id == rogue_id && role == KeyRoles::TARGETS
+  ));
+
+  // Delegated acme_id CAN sign an empty TargetsMeta for "acme-role".
+  let empty_acme = TargetsMeta::sign_deterministic(acme_kp.secret_key(), TargetsMeta::new_for_role("acme-role", 1, 5_000, vec![]).unwrap()).unwrap().to_postcard().unwrap();
+  let (ts_2, snap_2) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("acme-role", 1, Some(empty_acme.len() as u64), Some(blake3_hash(&empty_acme))).unwrap()]);
+  let vs_2 = state.verify_at(&store, &ts_2, &snap_2, 1_000).unwrap();
+  assert!(vs_2.verify_targets_for_role_at(&store, "acme-role", &empty_acme, 1, 1_000).is_ok());
+
+  // 2. Named role bypass: fallback_id (from "**") cannot forge TargetsMeta for named role "acme-role".
+  let acme_entry = TargetEntry::for_bytes("plugins/acme/app.wasm", b"acme-app").unwrap();
+  let forged_acme = TargetsMeta::sign_deterministic(fallback_kp.secret_key(), TargetsMeta::new_for_role("acme-role", 1, 5_000, vec![acme_entry]).unwrap()).unwrap().to_postcard().unwrap();
+  let (ts_3, snap_3) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("acme-role", 1, Some(forged_acme.len() as u64), Some(blake3_hash(&forged_acme))).unwrap()]);
+  let vs_3 = state.verify_at(&store, &ts_3, &snap_3, 1_000).unwrap();
+  assert!(matches!(
+    vs_3.verify_targets_for_role_at(&store, "acme-role", &forged_acme, 1, 1_000),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id, role, .. }) if key_id == fallback_id && role == KeyRoles::TARGETS
+  ));
+
+  // 3. Terminating rule cannot be bypassed in single-signer OR multi-signer threshold verification!
+  let crit_entry = TargetEntry::for_bytes("plugins/acme/critical/boot.wasm", b"critical-boot").unwrap();
+  let crit_by_fallback =
+    TargetsMeta::sign_deterministic(fallback_kp.secret_key(), TargetsMeta::new_for_role("fallback-role", 1, 5_000, vec![crit_entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  let (ts_4, snap_4) =
+    sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("fallback-role", 1, Some(crit_by_fallback.len() as u64), Some(blake3_hash(&crit_by_fallback))).unwrap()]);
+  let vs_4 = state.verify_at(&store, &ts_4, &snap_4, 1_000).unwrap();
+  assert!(matches!(
+    vs_4.verify_targets_for_role_at(&store, "fallback-role", &crit_by_fallback, 1, 1_000),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id, role, target_path }) if key_id == fallback_id && role == KeyRoles::TARGETS && target_path == "plugins/acme/critical/boot.wasm"
+  ));
+
+  // Multi-signer threshold=2 with [sec_kp, fallback_kp] on critical path: fallback_kp is terminated,
+  // leaving only 1 valid authorized signer (sec_kp) -> fails with TargetsThresholdNotMet(valid=1).
+  let crit_multi =
+    TargetsMeta::sign_multi_deterministic(&[sec_kp.secret_key(), fallback_kp.secret_key()], TargetsMeta::new_for_role("targets", 1, 5_000, vec![crit_entry]).unwrap()).unwrap().to_postcard().unwrap();
+  let (ts_5, snap_5) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("targets", 1, Some(crit_multi.len() as u64), Some(blake3_hash(&crit_multi))).unwrap()]);
+  let vs_5 = state.verify_at(&store, &ts_5, &snap_5, 1_000).unwrap();
+  assert_eq!(
+    vs_5.verify_targets_for_role_at(&store, "targets", &crit_multi, 2, 1_000),
+    Err(IntegrityError::TargetsThresholdNotMet { target_role: "targets".to_owned(), threshold: 2, valid_signatures: 1 })
+  );
+  // Threshold=1 succeeds with sec_kp alone counted!
+  let vt_ok = vs_5.verify_targets_for_role_at(&store, "targets", &crit_multi, 1, 1_000).unwrap();
+  assert_eq!(vt_ok.signer_key_ids(), &[sec_id]);
+}
+
+#[test]
+fn tuf_targets_verifier_caching_and_high_cardinality_delegation_correctness() {
+  let (ts_kp, snap_kp) = (kp(178), kp(179));
+  let target_kps: Vec<MlDsa65Keypair> = (0..6u8).map(|i| kp(180 + i)).collect();
+  let target_refs: Vec<&MlDsa65Keypair> = target_kps.iter().collect();
+  let mut store = build_full_tuf_store(&ts_kp, &snap_kp, &target_refs);
+  let target_ids: Vec<Blake3Hash> = target_kps.iter().map(|k| k.public_key().key_id()).collect();
+
+  // Add 24 unrelated delegations (mix of path patterns and hash prefixes) before the matching rule
+  // to exercise single-pass per-target delegation evaluation across S=6 signers, T=128 targets, D=25 rules.
+  for i in 0..16u8 {
+    store.add_delegation(PathDelegation::new(format!("other-pat-{i}"), KeyRoles::TARGETS, vec![target_ids[0]], vec![format!("unrelated/ns-{i}/*")], false).unwrap()).unwrap();
+  }
+  for i in 0..8u8 {
+    store.add_delegation(PathDelegation::new_hash_prefixes(format!("other-bin-{i}"), KeyRoles::TARGETS, vec![target_ids[0]], vec![format!("{i:02x}")], false).unwrap()).unwrap();
+  }
+  store.add_delegation(PathDelegation::new("releases-all", KeyRoles::TARGETS, target_ids.clone(), vec!["releases/**".into()], true).unwrap()).unwrap();
+
+  let entries: Vec<TargetEntry> = (0..128usize)
+    .map(|i| {
+      let body = format!("artifact-payload-{i:04}");
+      TargetEntry::for_bytes(format!("releases/pkg-{i:04}/mod.wasm"), body.as_bytes()).unwrap()
+    })
+    .collect();
+  let meta = TargetsMeta::new_for_role("releases-all", 1, 5_000, entries).unwrap();
+  let sks: Vec<_> = target_kps.iter().map(|k| k.secret_key()).collect();
+  let signed_bytes = TargetsMeta::sign_multi_deterministic(&sks, meta).unwrap().to_postcard().unwrap();
+
+  let snap_entry = SnapshotEntry::new("releases-all", 1, Some(signed_bytes.len() as u64), Some(blake3_hash(&signed_bytes))).unwrap();
+  let (ts_bytes, snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![snap_entry]);
+  let state = TufMetadataState::new();
+  let verified_snap = state.verify_at(&store, &ts_bytes, &snap_bytes, 1_000).unwrap();
+
+  let mut verifier = TufTargetsVerifier::new(&store, &verified_snap, 1_000);
+  assert_eq!(verifier.cached_roles_len(), 0);
+
+  // First verification populates cache with all 6 distinct verified signers.
+  let vt = verifier.verify_role("releases-all", &signed_bytes, 4).unwrap();
+  assert_eq!(vt.signer_key_ids().len(), 6);
+  assert_eq!(vt.len(), 128);
+  assert_eq!(verifier.cached_roles_len(), 1);
+  assert!(verifier.get_role("releases-all").is_some());
+
+  // Repeated verifications hit the O(1) cache cleanly.
+  for _ in 0..16 {
+    let cached = verifier.verify_role("releases-all", &signed_bytes, 6).unwrap();
+    assert_eq!(cached.len(), 128);
+  }
+  assert!(verifier.verify_target_bytes("releases-all", "releases/pkg-0042/mod.wasm", b"artifact-payload-0042").is_ok());
+  assert!(matches!(verifier.verify_target_bytes("releases-all", "releases/pkg-0042/mod.wasm", b"wrong"), Err(IntegrityError::InvalidLength { .. })));
+
+  // Requesting a higher threshold than cached valid signatures fails closed (does not falsely hit cache).
+  assert_eq!(verifier.verify_role("releases-all", &signed_bytes, 7), Err(IntegrityError::TargetsThresholdNotMet { target_role: "releases-all".to_owned(), threshold: 7, valid_signatures: 0 }));
+
+  // Tampered bytes with same length fail closed against snapshot digest even when role is cached.
+  let mut tampered = signed_bytes.clone();
+  tampered[0] ^= 0xFF;
+  assert!(matches!(verifier.verify_role("releases-all", &tampered, 1), Err(IntegrityError::TargetsDigestMismatch { .. })));
 }
