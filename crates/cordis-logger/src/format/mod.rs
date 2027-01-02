@@ -191,6 +191,7 @@ pub struct JsonFormatOptions {
   pub args_key: &'static str,
   pub bindings_key: Option<&'static str>,
   pub level_format: JsonLevelFormat,
+  otlp: bool,
 }
 impl Default for JsonFormatOptions {
   fn default() -> Self {
@@ -198,10 +199,42 @@ impl Default for JsonFormatOptions {
   }
 }
 impl JsonFormatOptions {
-  pub const CORDIS: Self =
-    Self { sn_key: "sn", timestamp_key: "ts", name_key: "name", type_key: "type", level_key: "level", args_key: "args", bindings_key: Some("bindings"), level_format: JsonLevelFormat::Numeric };
-  pub const GCP: Self =
-    Self { sn_key: "sn", timestamp_key: "timestamp", name_key: "name", type_key: "", level_key: "severity", args_key: "message", bindings_key: None, level_format: JsonLevelFormat::Uppercase };
+  pub const CORDIS: Self = Self {
+    sn_key: "sn",
+    timestamp_key: "ts",
+    name_key: "name",
+    type_key: "type",
+    level_key: "level",
+    args_key: "args",
+    bindings_key: Some("bindings"),
+    level_format: JsonLevelFormat::Numeric,
+    otlp: false,
+  };
+  pub const GCP: Self = Self {
+    sn_key: "sn",
+    timestamp_key: "timestamp",
+    name_key: "name",
+    type_key: "",
+    level_key: "severity",
+    args_key: "message",
+    bindings_key: None,
+    level_format: JsonLevelFormat::Uppercase,
+    otlp: false,
+  };
+  pub const OTLP: Self = Self {
+    sn_key: "",
+    timestamp_key: "timeUnixNano",
+    name_key: "",
+    type_key: "",
+    level_key: "severityNumber",
+    args_key: "body",
+    bindings_key: Some("attributes"),
+    level_format: JsonLevelFormat::Numeric,
+    otlp: true,
+  };
+  pub const fn is_otlp(&self) -> bool {
+    self.otlp
+  }
   const_setters!(
     with_sn_key(sn_key: &'static str),
     with_timestamp_key(timestamp_key: &'static str),
@@ -213,6 +246,9 @@ impl JsonFormatOptions {
     with_level_format(level_format: JsonLevelFormat),
   );
   pub const fn validate(&self) -> Result<(), &'static str> {
+    if self.otlp {
+      return Ok(());
+    }
     let keys = [
       self.sn_key,
       self.timestamp_key,
@@ -356,6 +392,7 @@ const GCP_CORE_SLOTS: ([u8; 16], u32) = (build_core_slots(JsonFormatOptions::GCP
 const _: () = {
   assert!(JsonFormatOptions::CORDIS.validate().is_ok());
   assert!(JsonFormatOptions::GCP.validate().is_ok());
+  assert!(JsonFormatOptions::OTLP.validate().is_ok());
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

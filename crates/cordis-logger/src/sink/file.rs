@@ -52,12 +52,38 @@ impl Drop for TempCleanup<'_> {
   }
 }
 
+#[cfg(unix)]
+fn same_regular_inode(dir: &CapDir, name: &OsStr, file: &File) -> bool {
+  use std::os::unix::fs::MetadataExt as _;
+  let (Ok(fmeta), Ok(dmeta)) = (file.metadata(), dir.symlink_metadata(name)) else {
+    return false;
+  };
+  dmeta.is_file() && !dmeta.file_type().is_symlink() && dmeta.dev() == fmeta.dev() && dmeta.ino() == fmeta.ino()
+}
+
 fn create_gzip_temp_file(dir: &CapDir) -> io::Result<(File, TempCleanup<'_>)> {
   let opts = SafeOpenOptions::write_create_new();
   for _ in 0..GZIP_TEMP_ATTEMPTS {
     let name = next_gzip_temp_name();
     match open_leaf_nofollow_in_dir(dir, OsStr::new(&name), opts) {
-      Ok(file) => return Ok((file, TempCleanup { dir, name, committed: false })),
+      Ok(file) => {
+        let mut cleanup = TempCleanup { dir, name, committed: false };
+        match file.try_lock() {
+          Ok(()) => {
+            #[cfg(unix)]
+            if !same_regular_inode(dir, OsStr::new(&cleanup.name), &file) {
+              cleanup.committed = true;
+              continue;
+            }
+            return Ok((file, cleanup));
+          }
+          Err(std::fs::TryLockError::WouldBlock) => {
+            cleanup.committed = true;
+            continue;
+          }
+          Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+      }
       Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
       Err(e) => return Err(e),
     }
@@ -83,16 +109,23 @@ fn stage_gzip_archive(dir: &CapDir, src_name: &str, gz_name: &str) -> io::Result
   let compressed = super::gzip::compress_to_gzip(&mut src, &mut dst)?;
   dst.flush()?;
   dst.sync_all()?;
-  drop(dst);
   drop(src);
+  #[cfg(not(unix))]
+  drop(dst);
   rename_no_clobber(dir, &cleanup.name, gz_name)?;
   cleanup.committed = true;
+  #[cfg(unix)]
+  drop(dst);
   let _ = dir.remove_file(src_name);
   Ok(compressed)
 }
 
 fn cleanup_orphan_gzip_temps(dir: &CapDir) {
   let Ok(entries) = dir.entries() else { return };
+  #[cfg(unix)]
+  let open_opts = SafeOpenOptions::read_only();
+  #[cfg(not(unix))]
+  let open_opts = SafeOpenOptions { write: true, ..SafeOpenOptions::default() };
   let mut removed_any = false;
   for entry in entries.take(16_384) {
     let Ok(entry) = entry else { continue };
@@ -100,7 +133,22 @@ fn cleanup_orphan_gzip_temps(dir: &CapDir) {
     if !name.to_str().is_some_and(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")) {
       continue;
     }
-    if dir.symlink_metadata(&name).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) && dir.remove_file(&name).is_ok() {
+    if !dir.symlink_metadata(&name).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+      continue;
+    }
+    let Ok(file) = open_leaf_nofollow_in_dir(dir, &name, open_opts) else {
+      continue;
+    };
+    if file.try_lock().is_err() {
+      continue;
+    }
+    #[cfg(unix)]
+    if !same_regular_inode(dir, &name, &file) {
+      continue;
+    }
+    #[cfg(not(unix))]
+    drop(file);
+    if dir.remove_file(&name).is_ok() {
       removed_any = true;
     }
   }

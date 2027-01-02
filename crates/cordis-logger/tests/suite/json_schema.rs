@@ -624,3 +624,126 @@ fn encode_scratch_caches_custom_schemas_alternating_variants_and_flattened_metad
   assert_eq!(err, bad.validate().unwrap_err());
   assert!(scratch.as_bytes().is_empty());
 }
+
+#[test]
+fn otlp_json_preset_emits_standard_log_record_schema_and_all_severities() {
+  const OTLP_PRESET: JsonFormatOptions = JsonFormatOptions::OTLP;
+  const OTLP_VALID: Result<(), &'static str> = OTLP_PRESET.validate();
+  assert!(OTLP_PRESET.is_otlp());
+  assert!(!JsonFormatOptions::CORDIS.is_otlp());
+  assert!(!JsonFormatOptions::GCP.is_otlp());
+  assert!(OTLP_VALID.is_ok());
+
+  let expected_nanos = format!("{}", u128::from(PINNED_EPOCH_MS) * 1_000_000);
+  let cases = [(LoggerType::Error, 17, "ERROR"), (LoggerType::Warn, 13, "WARN"), (LoggerType::Info, 9, "INFO"), (LoggerType::Debug, 5, "DEBUG"), (LoggerType::Trace, 1, "TRACE")];
+  for (kind, sev_num, sev_text) in cases {
+    let msg = msg_full(1, PINNED_EPOCH_MS, "svc:otlp", kind, vec![LogValue::from("hello")], Bindings::default());
+    let parsed = encode_json(json_opts(JsonFormatOptions::OTLP), &msg);
+    assert_eq!(parsed["timeUnixNano"], json!(expected_nanos));
+    assert_eq!(parsed["observedTimeUnixNano"], json!(expected_nanos));
+    assert_eq!(parsed["severityNumber"], json!(sev_num));
+    assert_eq!(parsed["severityText"], json!(sev_text));
+    assert_eq!(parsed["body"], json!({"stringValue": "hello"}));
+    assert_eq!(parsed["attributes"], json!([{"key": "logger.name", "value": {"stringValue": "svc:otlp"}}]));
+    assert!(parsed.get("traceId").is_none());
+    assert!(parsed.get("spanId").is_none());
+    assert!(parsed.get("flags").is_none());
+  }
+
+  // Empty args omits `body`; multi-arg emits `arrayValue`.
+  let empty_msg = msg_full(2, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![], Bindings::default());
+  let empty_parsed = encode_json(json_opts(JsonFormatOptions::OTLP), &empty_msg);
+  assert!(empty_parsed.get("body").is_none());
+
+  let multi_msg = msg_full(3, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("a"), LogValue::Int(-7)], Bindings::default());
+  let multi_parsed = encode_json(json_opts(JsonFormatOptions::OTLP), &multi_msg);
+  assert_eq!(multi_parsed["body"], json!({"arrayValue": {"values": [{"stringValue": "a"}, {"intValue": "-7"}]}}));
+
+  // Full OTLP LogRecord with all LogValue types, trace/span context, source location, thread, and stacktrace.
+  let bindings = Bindings::from_iter([
+    ("b_bool", LogValue::Bool(true)),
+    ("b_float", LogValue::Float(1.5)),
+    ("b_int", LogValue::Int(-42)),
+    ("b_null", LogValue::Null),
+    ("b_obj", LogValue::Object(std::collections::BTreeMap::from([("nested".into(), LogValue::from("v"))]))),
+    ("b_u64_big", LogValue::Uint(u64::MAX)),
+    ("b_uint", LogValue::Uint(99)),
+  ]);
+  let mut full = msg_full(4, PINNED_EPOCH_MS, "svc:full", LoggerType::Error, vec![LogValue::from("boom")], bindings);
+  full.trace_id = Some([0xab; 16]);
+  full.span_id = Some([0xcd; 8]);
+  full.parent_span_id = Some([0xef; 8]);
+  full.trace_flags = TRACE_FLAG_SAMPLED;
+  full.span_name = Some(Arc::from("http.handle"));
+  full.tracestate = TraceState::parse("vendor=1").map(Arc::new);
+  full.file = Some(Cow::Borrowed("src/main.rs"));
+  full.line = Some(77);
+  full.thread_id = Some(12);
+  full.thread_name = Some(Arc::from("worker-0"));
+  full.stacktrace = Some(Arc::from("frame0\nframe1"));
+
+  let opts = json_opts(JsonFormatOptions::OTLP).with_file(true).with_line_number(true).with_thread_ids(true).with_thread_names(true).with_stacktrace_level(LoggerLevel::Error);
+  let parsed = encode_json(opts, &full);
+  assert_eq!(parsed["traceId"], json!("abababababababababababababababab"));
+  assert_eq!(parsed["spanId"], json!("cdcdcdcdcdcdcdcd"));
+  assert_eq!(parsed["flags"], json!(u32::from(TRACE_FLAG_SAMPLED)));
+  assert_eq!(
+    parsed["attributes"],
+    json!([
+      {"key": "logger.name", "value": {"stringValue": "svc:full"}},
+      {"key": "b_bool", "value": {"boolValue": true}},
+      {"key": "b_float", "value": {"doubleValue": 1.5}},
+      {"key": "b_int", "value": {"intValue": "-42"}},
+      {"key": "b_null", "value": {}},
+      {"key": "b_obj", "value": {"kvlistValue": {"values": [{"key": "nested", "value": {"stringValue": "v"}}]}}},
+      {"key": "b_u64_big", "value": {"stringValue": "18446744073709551615"}},
+      {"key": "b_uint", "value": {"intValue": "99"}},
+      {"key": "span.name", "value": {"stringValue": "http.handle"}},
+      {"key": "parent.span.id", "value": {"stringValue": "efefefefefefefef"}},
+      {"key": "tracestate", "value": {"stringValue": "vendor=1"}},
+      {"key": "code.file.path", "value": {"stringValue": "src/main.rs"}},
+      {"key": "code.line.number", "value": {"intValue": "77"}},
+      {"key": "thread.id", "value": {"intValue": "12"}},
+      {"key": "thread.name", "value": {"stringValue": "worker-0"}},
+      {"key": "exception.stacktrace", "value": {"stringValue": "frame0\nframe1"}},
+    ])
+  );
+}
+
+#[test]
+fn otlp_json_preserves_safe_escaping_float_guards_depth_max_bytes_and_writer_exporter() {
+  // 1. SafeJsonFormatter escaping for control/BiDi chars.
+  let msg = msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("safe\u{202E}rtl\x7fend")], Bindings::default());
+  let raw = String::from_utf8(encode_record(json_opts(JsonFormatOptions::OTLP), &msg).unwrap()).unwrap();
+  assert!(!raw.contains('\u{202E}') && raw.contains("\\u202e") && raw.contains("\\u007f"));
+
+  // 2. Non-finite float rejection.
+  let nan_msg = msg_full(2, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::Float(f64::NAN)], Bindings::default());
+  assert!(encode_record(json_opts(JsonFormatOptions::OTLP), &nan_msg).unwrap_err().contains("non-finite float"));
+
+  // 3. Depth guard and precedence over max_bytes.
+  let too_deep = make_deep_value(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  let deep_msg = msg_full(3, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("x".repeat(256))], Bindings::from_iter([("deep", too_deep)]));
+  let mut scratch = EncodeScratch::with_max_bytes(32, 32);
+  let err = encode_record_into(json_opts(JsonFormatOptions::OTLP), &deep_msg, &mut scratch).unwrap_err();
+  assert!(err.contains("nesting depth"), "unexpected error: {err}");
+  assert!(scratch.as_bytes().is_empty());
+
+  // 4. MaxBytes overflow clears scratch.
+  let big_msg = msg_full(4, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("x".repeat(256))], Bindings::default());
+  let err = encode_record_into(json_opts(JsonFormatOptions::OTLP), &big_msg, &mut scratch).unwrap_err();
+  assert!(err.contains("exceeds maximum of 32 bytes"), "unexpected error: {err}");
+  assert!(scratch.as_bytes().is_empty());
+
+  // 5. WriterExporter integration.
+  let buf = SharedBuf::default();
+  let exp = WriterExporter::with_config(buf.clone(), ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::OTLP));
+  let rec = msg_full(5, PINNED_EPOCH_MS, "otlp:writer", LoggerType::Warn, vec![LogValue::from("disk full")], Bindings::from_iter([("disk", LogValue::from("/var"))]));
+  exp.export(&rec).unwrap();
+  exp.flush();
+  let parsed: Value = serde_json::from_str(buf.text().trim()).unwrap();
+  assert_eq!(parsed["severityNumber"], json!(13));
+  assert_eq!(parsed["severityText"], json!("WARN"));
+  assert_eq!(parsed["body"], json!({"stringValue": "disk full"}));
+  exp.shutdown();
+}

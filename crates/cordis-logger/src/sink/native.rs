@@ -81,9 +81,12 @@ impl ParkState {
 }
 #[derive(Default)]
 struct SharedQueue {
-  max_bytes: u64,
-  batch_items: u64,
-  batch_bytes: u64,
+  cap: AtomicU64,
+  max_bytes: AtomicU64,
+  batch_items: AtomicU64,
+  batch_bytes: AtomicU64,
+  debt_items: AtomicU64,
+  debt_bytes: AtomicU64,
   shard_arena_cap: usize,
   global_avail: CachePadded<AtomicU64>,
   non_empty_mask: CachePadded<AtomicU64>,
@@ -134,9 +137,9 @@ impl SharedQueue {
   }
   fn pull_from_global(&self, shard_idx: usize, charged: u64) -> bool {
     let local = self.shards[shard_idx].0.avail.load(Ordering::Relaxed);
-    let want_items = if (local >> ITEMS_SHIFT) < 1 { self.batch_items } else { 0 };
+    let want_items = if (local >> ITEMS_SHIFT) < 1 { self.batch_items.load(Ordering::Relaxed) } else { 0 };
     let local_bytes = local & BYTES_MASK;
-    let want_bytes = if local_bytes < charged { self.batch_bytes.max(charged - local_bytes) } else { 0 };
+    let want_bytes = if local_bytes < charged { self.batch_bytes.load(Ordering::Relaxed).max(charged - local_bytes) } else { 0 };
     if want_items == 0 && want_bytes == 0 {
       return true;
     }
@@ -179,15 +182,108 @@ impl SharedQueue {
     self.reclaim_to_global(shard_idx);
     self.pull_from_global(shard_idx, charged) && self.try_take_local(shard_idx, charged)
   }
-  fn release_budget(&self, items: u64, bytes: u64) {
+  fn pay_debt(atom: &AtomicU64, amount: u64) -> u64 {
+    if amount == 0 || atom.load(Ordering::Acquire) == 0 {
+      return 0;
+    }
+    match atom.try_update(Ordering::AcqRel, Ordering::Acquire, |d| (d > 0).then(|| d - d.min(amount))) {
+      Ok(prev) => prev.min(amount),
+      Err(_) => 0,
+    }
+  }
+  fn release_budget(&self, mut items: u64, mut bytes: u64) {
+    if self.debt_items.load(Ordering::Relaxed) != 0 {
+      items -= Self::pay_debt(&self.debt_items, items);
+    }
+    if self.debt_bytes.load(Ordering::Relaxed) != 0 {
+      bytes -= Self::pay_debt(&self.debt_bytes, bytes);
+    }
     let delta = (items << ITEMS_SHIFT) | bytes;
-    self.global_avail.0.fetch_add(delta, Ordering::Release);
+    if delta != 0 {
+      self.global_avail.0.fetch_add(delta, Ordering::Release);
+    }
     fence(Ordering::SeqCst);
     if self.waiters_full.0.load(Ordering::Relaxed) == 0 {
       return;
     }
     let _g = lock(&self.park);
     self.not_full.notify_all();
+  }
+  fn resize(&self, cap: usize, max_bytes: usize) -> Result<(), &'static str> {
+    let _g = lock(&self.park);
+    if self.closed.load(Ordering::Acquire) {
+      return Err("exporter worker disconnected");
+    }
+    let new_cap = (cap.max(1) as u64).min((1u64 << 24) - 1);
+    let new_bytes = (max_bytes.max(1) as u64).min(BYTES_MASK);
+    let old_cap = self.cap.swap(new_cap, Ordering::AcqRel);
+    let old_bytes = self.max_bytes.swap(new_bytes, Ordering::AcqRel);
+    if new_cap == old_cap && new_bytes == old_bytes {
+      return Ok(());
+    }
+    self.batch_items.store((new_cap / QUEUE_SHARDS as u64).max(1), Ordering::Release);
+    self.batch_bytes.store((new_bytes / QUEUE_SHARDS as u64).max(1), Ordering::Release);
+    self.reclaim_to_global(usize::MAX);
+    if new_cap > old_cap {
+      let add = new_cap - old_cap;
+      let credit = add - Self::pay_debt(&self.debt_items, add);
+      if credit > 0 {
+        self.global_avail.0.fetch_add(credit << ITEMS_SHIFT, Ordering::Release);
+      }
+    } else if new_cap < old_cap {
+      self.debt_items.fetch_add(old_cap - new_cap, Ordering::AcqRel);
+      loop {
+        let d = self.debt_items.load(Ordering::Acquire);
+        if d == 0 {
+          break;
+        }
+        let taken = match self.global_avail.0.try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+          let t = (g >> ITEMS_SHIFT).min(d);
+          (t > 0).then(|| g - (t << ITEMS_SHIFT))
+        }) {
+          Ok(prev) => (prev >> ITEMS_SHIFT).min(d),
+          Err(_) => 0,
+        };
+        if taken == 0 {
+          break;
+        }
+        let paid = Self::pay_debt(&self.debt_items, taken);
+        if taken > paid {
+          self.global_avail.0.fetch_add((taken - paid) << ITEMS_SHIFT, Ordering::Release);
+        }
+      }
+    }
+    if new_bytes > old_bytes {
+      let add = new_bytes - old_bytes;
+      let credit = add - Self::pay_debt(&self.debt_bytes, add);
+      if credit > 0 {
+        self.global_avail.0.fetch_add(credit, Ordering::Release);
+      }
+    } else if new_bytes < old_bytes {
+      self.debt_bytes.fetch_add(old_bytes - new_bytes, Ordering::AcqRel);
+      loop {
+        let d = self.debt_bytes.load(Ordering::Acquire);
+        if d == 0 {
+          break;
+        }
+        let taken = match self.global_avail.0.try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+          let t = (g & BYTES_MASK).min(d);
+          (t > 0).then(|| g - t)
+        }) {
+          Ok(prev) => (prev & BYTES_MASK).min(d),
+          Err(_) => 0,
+        };
+        if taken == 0 {
+          break;
+        }
+        let paid = Self::pay_debt(&self.debt_bytes, taken);
+        if taken > paid {
+          self.global_avail.0.fetch_add(taken - paid, Ordering::Release);
+        }
+      }
+    }
+    self.not_full.notify_all();
+    Ok(())
   }
 }
 struct SendCtx<'a> {
@@ -304,7 +400,15 @@ impl WorkerHandle {
     let (cap, max_bytes) = ((cap.max(1) as u64).min((1u64 << 24) - 1), (max_bytes.max(1) as u64).min(BYTES_MASK));
     let (batch_items, batch_bytes) = ((cap / QUEUE_SHARDS as u64).max(1), (max_bytes / QUEUE_SHARDS as u64).max(1));
     let shard_arena_cap = (max_bytes as usize).min(256 * 1024);
-    let q = Arc::new(SharedQueue { max_bytes, batch_items, batch_bytes, shard_arena_cap, global_avail: CachePadded(AtomicU64::new((cap << ITEMS_SHIFT) | max_bytes)), ..SharedQueue::default() });
+    let q = Arc::new(SharedQueue {
+      cap: AtomicU64::new(cap),
+      max_bytes: AtomicU64::new(max_bytes),
+      batch_items: AtomicU64::new(batch_items),
+      batch_bytes: AtomicU64::new(batch_bytes),
+      shard_arena_cap,
+      global_avail: CachePadded(AtomicU64::new((cap << ITEMS_SHIFT) | max_bytes)),
+      ..SharedQueue::default()
+    });
     let wq = Arc::clone(&q);
     let handle = thread::Builder::new()
       .name(name.to_owned())
@@ -439,7 +543,7 @@ impl WorkerHandle {
     with_encoded_record(opts, msg, |bytes| {
       let (err_gen, len, ts) = ((ctx.last_error.state.0.load(Ordering::Relaxed) >> 32) as u32, bytes.len(), msg.ts);
       let (charged, block) = ((len as u64).min(BYTES_MASK), ctx.mode == BackpressureMode::Block);
-      if charged > self.q.max_bytes {
+      if charged > self.q.max_bytes.load(Ordering::Relaxed) {
         return ctx.drop_lossy();
       }
       if !self.q.try_acquire(shard_idx, charged) {
@@ -452,12 +556,15 @@ impl WorkerHandle {
         let mut p = lock(&self.q.park);
         self.q.waiters_full.0.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::SeqCst);
-        let acquired = loop {
+        let outcome = loop {
           if ctx.is_closed(&self.q) {
-            break false;
+            break Err(true);
+          }
+          if charged > self.q.max_bytes.load(Ordering::Acquire) {
+            break Err(false);
           }
           if self.q.try_acquire(shard_idx, charged) {
-            break true;
+            break Ok(());
           }
           self.q.urgent.store(true, Ordering::Release);
           self.q.not_empty.notify_one();
@@ -465,8 +572,8 @@ impl WorkerHandle {
         };
         self.q.waiters_full.0.fetch_sub(1, Ordering::Relaxed);
         drop(p);
-        if !acquired {
-          return ctx.fail(true);
+        if let Err(disconnected) = outcome {
+          return if disconnected { ctx.fail(true) } else { ctx.drop_lossy() };
         }
       }
       let wake = {
@@ -615,6 +722,28 @@ impl ConsoleBackend {
     match self {
       Self::Shared { dropped, .. } => dropped.0.load(Ordering::Relaxed),
       Self::Lazy(w) => w.dropped.load(Ordering::Relaxed),
+    }
+  }
+  pub(super) fn update_queue_limits(&self, cap: usize, max_bytes: usize) -> Result<(), &'static str> {
+    match self {
+      Self::Shared { .. } => {
+        if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
+          Ok(())
+        } else {
+          Err("cannot resize shared console exporter queue")
+        }
+      }
+      Self::Lazy(w) => {
+        if let Some(init) = lock(&w.init).as_mut() {
+          init.capacity = cap;
+          init.max_bytes = max_bytes;
+          return Ok(());
+        }
+        match w.worker.get() {
+          Some(Ok(handle)) => handle.q.resize(cap, max_bytes),
+          _ => Err("exporter worker disconnected"),
+        }
+      }
     }
   }
   pub(super) fn sync(&self, close: bool) {
