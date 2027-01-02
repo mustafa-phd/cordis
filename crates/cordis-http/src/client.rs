@@ -1,4 +1,4 @@
-use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
+use crate::body::{HttpRequestMeta, HttpResponse, HttpTiming, RequestBody, maybe_decompress_response};
 use crate::cache::{self, CacheConfig, CacheLookup, CacheMode, HttpCacheStore, MemoryCacheStore, RedirectedCacheTarget, SharedCacheStore};
 use crate::retry::{ResolvedRetryPolicy, RetryBudgetMap, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
 use crate::settings::{
@@ -19,6 +19,33 @@ use std::{borrow::Cow, collections::HashMap, fmt, net::IpAddr, net::SocketAddr, 
 use url::Url;
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 const STATIC_CONTENT_TYPES: [&str; 4] = ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "application/x-postcard"];
+
+#[cfg(not(target_arch = "wasm32"))]
+type FallbackTimingStart = std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+type FallbackTimingStart = ();
+
+#[inline]
+fn fallback_timing_start() -> FallbackTimingStart {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    std::time::Instant::now()
+  }
+}
+
+#[inline]
+fn finish_fallback_timing(start: FallbackTimingStart) -> HttpTiming {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let elapsed = start.elapsed();
+    HttpTiming { dns_lookup: None, tcp_connect: None, tls_handshake: None, ttfb: elapsed, total: elapsed }
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    let _ = start;
+    HttpTiming::default()
+  }
+}
 fn normalize_method(mut s: String) -> Cow<'static, str> {
   let t = s.trim();
   for m in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"] {
@@ -177,8 +204,8 @@ impl<'a> HopCtx<'a> {
       (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
     (init.http2_initial_stream_window_size, init.http2_initial_connection_window_size, init.http2_max_frame_size, init.http2_keep_alive_interval) =
       (self.eff(|c| c.http2_initial_stream_window_size), self.eff(|c| c.http2_initial_connection_window_size), self.eff(|c| c.http2_max_frame_size), self.eff(|c| c.http2_keep_alive_interval));
-    (init.local_address, init.tcp_nodelay, init.tcp_keepalive, init.capture_trailers) =
-      (self.eff(|c| c.local_address), self.eff(|c| c.tcp_nodelay), self.eff(|c| c.tcp_keepalive), self.eff(|c| c.capture_trailers));
+    (init.local_address, init.tcp_nodelay, init.tcp_keepalive, init.capture_trailers, init.capture_timing) =
+      (self.eff(|c| c.local_address), self.eff(|c| c.tcp_nodelay), self.eff(|c| c.tcp_keepalive), self.eff(|c| c.capture_trailers), self.eff(|c| c.capture_timing));
     init.dns_resolver = self.ov.and_then(|c| c.dns_resolver.clone()).or_else(|| self.base.config.dns_resolver.clone());
     init.on_informational = self.on_informational.cloned().or_else(|| self.ov.and_then(|c| c.on_informational.clone())).or_else(|| self.base.config.on_informational.clone());
     init
@@ -534,13 +561,21 @@ impl Http {
       hop_ctx.check_scheme(cur_url.as_ref(), init.block_private_ips)?;
       match cur_url.scheme() {
         "data" => {
+          let timing_start = init.capture_timing.unwrap_or(false).then(fallback_timing_start);
           let mut resp = crate::local::fetch_data_url(cur_url.as_ref(), init.method, max_body)?;
+          if let Some(start) = timing_start {
+            resp = resp.with_timing(finish_fallback_timing(start));
+          }
           resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
           return Ok(resp);
         }
         "file" => {
+          let timing_start = init.capture_timing.unwrap_or(false).then(fallback_timing_start);
           let root = hop_ctx.file_root().ok_or_else(|| HttpError::config_error("unsupported URL scheme 'file'"))?;
           let mut resp = crate::local::fetch_file_url(cur_url.as_ref(), init.method, root, max_body).await?;
+          if let Some(start) = timing_start {
+            resp = resp.with_timing(finish_fallback_timing(start));
+          }
           resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
           return Ok(resp);
         }
@@ -561,14 +596,33 @@ impl Http {
       let hop_headers_for_cache = (hops > 0 && redirect_target.is_some()).then(|| hop_init.headers.clone());
       let move_url = self.shared.sets_response_url && matches!(&cur_url, Cow::Owned(u) if !url_requires_sanitization(u));
       let (req_url, saved_url) = if move_url { (cur_url.into_owned(), None) } else { (cur_url.as_ref().clone(), Some(cur_url)) };
+      let capture_timing = hop_init.capture_timing.unwrap_or(false);
       #[cfg(not(target_arch = "wasm32"))]
       let resp = if let Some(ntex_t) = self.shared.transport.as_any().and_then(|a| a.downcast_ref::<crate::transport::NtexHttpTransport>()) {
         ntex_t.fetch_with_replay(req_url, hop_init, header_replay.clone()).await?
       } else {
-        self.shared.transport.fetch(req_url, hop_init).await?
+        let timing_start = capture_timing.then(fallback_timing_start);
+        let resp = self.shared.transport.fetch(req_url, hop_init).await?;
+        if let Some(start) = timing_start
+          && resp.timing().is_none()
+        {
+          resp.with_timing(finish_fallback_timing(start))
+        } else {
+          resp
+        }
       };
       #[cfg(target_arch = "wasm32")]
-      let resp = self.shared.transport.fetch(req_url, hop_init).await?;
+      let resp = {
+        let timing_start = capture_timing.then(fallback_timing_start);
+        let resp = self.shared.transport.fetch(req_url, hop_init).await?;
+        if let Some(start) = timing_start
+          && resp.timing().is_none()
+        {
+          resp.with_timing(finish_fallback_timing(start))
+        } else {
+          resp
+        }
+      };
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
         let redir_url = match saved_url {
           Some(u) => u,
@@ -680,7 +734,7 @@ impl RequestBuilder<'_> {
       block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
       http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64, http2_keep_alive_interval_duration: Duration,
       unix_socket: impl Into<String>, file_root: impl Into<String>, allow_data_urls: bool,
-      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, dns_resolver: Arc<dyn DnsResolver>,
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, dns_resolver: Arc<dyn DnsResolver>,
       cache: CacheConfig, cache_store: Arc<dyn HttpCacheStore>, cache_mode: CacheMode,
       signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, on_informational: InformationalHook, multipart: crate::multipart::Form
     ];

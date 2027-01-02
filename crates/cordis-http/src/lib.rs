@@ -175,7 +175,8 @@ mod transport;
 mod url;
 pub use addr::{parse_bracketed_ipv6, parse_ip, parse_ip_raw, parse_port_bytes, split_host_port};
 pub use body::{
-  BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, WireBytes, iter_content_encoding_tokens, ready_trailers,
+  BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpTiming, HttpVersion, RequestBody, ResponseBody, TrailersFuture, WireBytes, iter_content_encoding_tokens,
+  ready_trailers,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, Upgraded, bytes_to_native, native_to_bytes};
@@ -247,7 +248,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     ]
     .into_iter()
     .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description));
-    let b = ["auto_decompress", "keep_alive", "capture_trailers"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
+    let b = ["auto_decompress", "keep_alive", "capture_trailers", "capture_timing"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
     [
       "headers_timeout", "body_timeout", "read_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host",
       "http2_initial_stream_window_size", "http2_initial_connection_window_size", "http2_max_frame_size", "http2_keep_alive_interval",

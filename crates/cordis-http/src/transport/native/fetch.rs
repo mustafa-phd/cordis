@@ -1,9 +1,8 @@
-#[cfg(feature = "tls")]
-use super::connect::tls_info_key;
-use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
+use super::LocalPermit;
+use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_target_key, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, H2TransportOptions, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
-use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, UpgradeWriteCmd, UpgradeWriteErr, Upgraded, native_to_bytes};
+use crate::body::{HttpResponse, HttpTiming, HttpVersion, RequestBody, ResponseBody, TrailersFuture, UpgradeWriteCmd, UpgradeWriteErr, Upgraded, native_to_bytes};
 use crate::proxy::{ProxyScheme, ResolvedProxy, is_plain_http_proxy_header};
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
@@ -126,8 +125,10 @@ async fn drive_upgraded_connection(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_fetch(
   env: Rc<WorkerEnv>, url: Url, mut init: FetchInit, mut header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, capture_tls_info: bool,
-  mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
+  mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>, permit: LocalPermit,
 ) {
+  let capture_timing = init.capture_timing.unwrap_or(false);
+  let req_start = capture_timing.then(Instant::now);
   let head_fut = async {
     crate::client::check_abort(init.signal.as_ref())?;
     ensure!(
@@ -164,6 +165,7 @@ pub(super) async fn execute_fetch(
     let ssrf_err = |m: &str| HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {m}"));
     let (dns_resolver_id, active_dns) = env.active_dns(init.dns_resolver.as_ref());
     let needs_local_target_dns = init.block_private_ips || init.proxy.as_ref().is_none_or(|p| p.is_socks() && !p.scheme().is_remote_dns());
+    let mut dns_lookup: Option<Duration> = None;
     let resolved_pinned = if init.unix_socket.is_some() {
       None
     } else if let Some(addrs) = init.pinned_addrs.take() {
@@ -176,29 +178,40 @@ pub(super) async fn execute_fetch(
       None
     } else if init.block_private_ips {
       let host = url.host_str().ok_or_else(|| ssrf_err("missing target host"))?;
-      Some(
-        active_dns
-          .resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback)
-          .await
-          .map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), false))?,
-      )
+      let dns_t0 = capture_timing.then(Instant::now);
+      let res = active_dns
+        .resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback)
+        .await
+        .map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), false))?;
+      if let Some(t0) = dns_t0 {
+        dns_lookup = Some(t0.elapsed());
+      }
+      Some(res)
     } else {
       let host = url.host_str().ok_or_else(|| HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "missing target host", None))?;
-      Some(
-        active_dns
-          .resolve_host_port(host, url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }))
-          .await
-          .map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), false))?,
-      )
+      let dns_t0 = capture_timing.then(Instant::now);
+      let res = active_dns
+        .resolve_host_port(host, url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }))
+        .await
+        .map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), false))?;
+      if let Some(t0) = dns_t0 {
+        dns_lookup = Some(t0.elapsed());
+      }
+      Some(res)
     };
     ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "no addresses", None));
     let resolved_proxy_addrs = match &init.proxy {
       Some(p) => {
+        let dns_t0 = capture_timing.then(Instant::now);
         let mut addrs = if init.block_private_ips {
           active_dns.resolve_host_port_with_loopback(p.host(), p.port(), init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?
         } else {
           active_dns.resolve_host_port(p.host(), p.port()).await.map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), true))?
         };
+        if let Some(t0) = dns_t0 {
+          let d = t0.elapsed();
+          dns_lookup = Some(dns_lookup.map_or(d, |prev| prev.saturating_add(d)));
+        }
         ensure!(!addrs.is_empty(), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "proxy no addresses", None));
         filter_addrs_for_local_address(&mut addrs, tcp_opts.local_address).map_err(|msg| net_err(&init.method, &sanitize_parsed_url(&url), msg))?;
         Some(addrs)
@@ -248,6 +261,7 @@ pub(super) async fn execute_fetch(
       h2_opts,
       no_keep_alive: no_ka,
       capture_trailers,
+      capture_timing,
       idle_secs,
       max_idle_per_host,
       block_private_ips: init.block_private_ips,
@@ -362,6 +376,7 @@ pub(super) async fn execute_fetch(
     let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let remaining_to = || super::remaining_deadline_timeout(headers_dl, req_timeout, init.method.as_ref(), || std::borrow::Cow::Owned(sanitize_parsed_url(&url)));
     let mut _preconnect_guard = None;
+    let mut preconnect_tcp: Option<Duration> = None;
     let auth_key = AuthorityKeyRef { pool: shared_pool_key, is_https, host: AsciiStr(target_host), port: target_port };
     if init.proxy.is_none()
       && let Some(addrs) = resolved_pinned.as_ref().filter(|v| v.len() > 1)
@@ -382,6 +397,7 @@ pub(super) async fn execute_fetch(
           (None, rem) => rem,
         };
         let io_cfg = env.race_io_cfg.clone();
+        let race_t0 = capture_timing.then(Instant::now);
         let (win_addr, io) = run_with_timeout_and_abort(
           happy_eyeballs_race(addrs, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, io_cfg.clone(), tcp_opts), || io::Error::other("no addresses")),
           race_to,
@@ -391,6 +407,7 @@ pub(super) async fn execute_fetch(
         )
         .await?
         .map_err(|e| classify_io_error(&e, &init.method, &sanitize_parsed_url(&url), connect_timeout))?;
+        preconnect_tcp = race_t0.map(|t0| t0.elapsed());
         let ticket = env.next_ticket.get().wrapping_add(1);
         env.next_ticket.set(ticket);
         let pre_key = (win_addr, tcp_opts);
@@ -400,13 +417,13 @@ pub(super) async fn execute_fetch(
       }
     }
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
-    let (mut last_res, mut winning_addr, mut winning_tls_store) = (None, None, None);
+    let (mut last_res, mut winning_addr, mut winning_tls_store, mut winning_conn_timing) = (None, None, None, None);
     for idx in 0..addr_count {
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(&auth_key, addr, ka_lifetime) };
       let pool_key = shared_pool_key.with_isolation(isolation);
-      let (client, tls_store) = if pending_req_trailers.is_some() || has_on_info || upgrade_io_slot.is_some() {
+      let (client, tls_store, timing_store) = if pending_req_trailers.is_some() || has_on_info || upgrade_io_slot.is_some() {
         build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), init.on_informational.clone(), upgrade_io_slot.clone())
       } else {
         get_or_build_client(&env, &init, &pool_key, &tls)
@@ -429,12 +446,16 @@ pub(super) async fn execute_fetch(
       };
       let res = match run_with_timeout_and_abort(send_fut, attempt_to, init.signal.as_ref(), &init.method, url.as_str()).await {
         Ok(Err(e)) if can_retry_stale && is_stale_err(&e) => {
+          if let Some(ts) = &timing_store {
+            let _ = ts.borrow_mut().take(&connect_target_key(target_host, target_port, addr));
+          }
           let retry_hdrs = if let Some(replay) = &header_replay { Some(replay.rebuild()) } else { is_last.then(|| std::mem::take(&mut init.headers)) };
           let retry_fut = send_once(&client, take_body(&mut init.body, !is_last), addr, retry_hdrs, &init.headers);
           run_with_timeout_and_abort(retry_fut, remaining_to()?, init.signal.as_ref(), &init.method, url.as_str()).await
         }
         other => other,
       };
+      winning_conn_timing = timing_store.as_ref().and_then(|ts| ts.borrow_mut().take(&connect_target_key(target_host, target_port, addr)));
       let is_fallback_connect_err = |e: &ClientError| match e {
         ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) => {
           #[cfg(feature = "tls")]
@@ -456,6 +477,7 @@ pub(super) async fn execute_fetch(
     let mut resp = last_res
       .ok_or_else(|| net_err(&init.method, &sanitize_parsed_url(&url), "no target addresses attempted"))??
       .map_err(|e| classify_client_error(&e, &init.method, &sanitize_parsed_url(&url), req_timeout, connect_timeout))?;
+    let ttfb = req_start.map(|t0| t0.elapsed());
     ensure!(
       !resp.headers().get_all(&TRANSFER_ENCODING).any(|v| !trim_ows(v.as_bytes()).eq_ignore_ascii_case(b"chunked")),
       HttpError::with_code(HttpErrorCode::ProtocolError, init.method.as_ref(), &sanitize_parsed_url(&url), "unsupported Transfer-Encoding header", None)
@@ -504,7 +526,7 @@ pub(super) async fn execute_fetch(
     let is_h1_chunked = status != 101 && capture_trailers && http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
     let h1_trailers: Option<SlotState> = is_h1_chunked.then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id))).flatten();
     #[cfg(feature = "tls")]
-    let tls_info = if is_https { winning_tls_store.as_ref().and_then(|s| s.borrow_mut().get(&tls_info_key(target_host, target_port, winning_addr)).cloned()) } else { None };
+    let tls_info = if is_https { winning_tls_store.as_ref().and_then(|s| s.borrow_mut().get(&connect_target_key(target_host, target_port, winning_addr)).cloned()) } else { None };
     #[cfg(not(feature = "tls"))]
     let tls_info = {
       let _ = winning_tls_store;
@@ -512,10 +534,39 @@ pub(super) async fn execute_fetch(
     };
     let sanitized_url = sanitize_parsed_url_owned(url);
     let payload = resp.take_payload();
-    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers, upgrade_io))
+    let tcp_connect = match (preconnect_tcp, winning_conn_timing) {
+      (Some(pre), Some(ct)) => Some(pre.saturating_add(ct.tcp)),
+      (Some(pre), None) => Some(pre),
+      (None, Some(ct)) => Some(ct.tcp),
+      (None, None) => None,
+    };
+    let tls_handshake = winning_conn_timing.and_then(|ct| ct.tls);
+    Ok((
+      payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers, upgrade_io, dns_lookup, tcp_connect,
+      tls_handshake, ttfb,
+    ))
   };
   let Ok(head_res) = crate::select_either(head_fut, reply.closed()).await else { return };
-  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers, upgrade_io) = match head_res {
+  let (
+    mut payload,
+    status,
+    status_text,
+    sanitized_url,
+    resp_headers,
+    http_version,
+    remote_addr,
+    tls_info,
+    is_empty,
+    is_upgrade,
+    decl_len,
+    is_h1_chunked,
+    h1_trailers,
+    upgrade_io,
+    dns_lookup,
+    tcp_connect,
+    tls_handshake,
+    ttfb,
+  ) = match head_res {
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
@@ -523,7 +574,12 @@ pub(super) async fn execute_fetch(
     |rx: TrailersRx, method: std::borrow::Cow<'static, str>, url: String| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err(&method, &url, "transport closed"))) }) };
   let finish_resp = |mut body: ResponseBody, url: String| {
     body.set_declared_content_length(decl_len);
-    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr, tls_info)
+    let timing = req_start.map(|t0| {
+      let total = t0.elapsed();
+      let ttfb = ttfb.unwrap_or(total).min(total);
+      HttpTiming { dns_lookup, tcp_connect, tls_handshake, ttfb, total }
+    });
+    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr, tls_info, timing)
   };
   if let Some(io_ref) = upgrade_io {
     let (mut initial_chunks, mut buffered_len, mut eof, mut immediate_err) = (VecDeque::new(), 0usize, false, None::<io::Error>);
@@ -563,6 +619,7 @@ pub(super) async fn execute_fetch(
       io_ref.close();
       return;
     }
+    drop(permit);
     drive_upgraded_connection(payload, io_ref, read_tx, write_rx, write_err, eof || has_immediate_err).await;
     return;
   }

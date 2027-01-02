@@ -1,6 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::Upgraded;
-use super::{BoxByteStream, HttpRequestMeta, HttpVersion, TrailersFuture};
+use super::{BoxByteStream, HttpRequestMeta, HttpTiming, HttpVersion, TrailersFuture};
 use crate::{error::HttpError, headers::HttpHeaders, security::TlsInfo, url::from_postcard_bytes};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -397,6 +397,7 @@ pub struct HttpResponse {
   version: Option<HttpVersion>,
   remote_addr: Option<SocketAddr>,
   tls_info: Option<Arc<TlsInfo>>,
+  timing: Option<Arc<HttpTiming>>,
 }
 
 macro_rules! resp_accessors {
@@ -433,6 +434,15 @@ impl HttpResponse {
 
   pub fn with_tls_info(mut self, v: TlsInfo) -> Self {
     self.tls_info = Some(Arc::new(v));
+    self
+  }
+
+  pub fn timing(&self) -> Option<&HttpTiming> {
+    self.timing.as_deref()
+  }
+
+  pub fn with_timing(mut self, v: HttpTiming) -> Self {
+    self.timing = Some(Arc::new(v));
     self
   }
 
@@ -480,12 +490,13 @@ impl HttpResponse {
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn from_parts(
     status: u16, status_text: &'static str, headers: HttpHeaders, url: String, body: ResponseBody, version: Option<HttpVersion>, remote_addr: Option<SocketAddr>, tls_info: Option<Arc<TlsInfo>>,
+    timing: Option<HttpTiming>,
   ) -> Self {
-    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr, tls_info }
+    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr, tls_info, timing: timing.map(Arc::new) }
   }
 
   fn with_body(status: u16, status_text: impl Into<Cow<'static, str>>, body: ResponseBody) -> Self {
-    Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None, tls_info: None }
+    Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None, tls_info: None, timing: None }
   }
 
   fn status_err(&self, with_resp: Option<Self>) -> HttpError {

@@ -18,7 +18,7 @@ use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::
 use std::io::{BufRead, IoSlice, Write};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
-use std::{cell::RefCell, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, task::Poll, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, task::Poll, time::Duration, time::Instant};
 
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -310,14 +310,50 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
     Ok(io)
   }
 }
+pub(super) type ConnectTargetKey = (String, u16, Option<SocketAddr>);
 #[cfg(feature = "tls")]
-pub(super) type TlsInfoKey = (String, u16, Option<SocketAddr>);
-#[cfg(feature = "tls")]
-pub(super) type TlsInfoStore = Rc<RefCell<cordis_core::LruCache<TlsInfoKey, Arc<TlsInfo>>>>;
+pub(super) type TlsInfoStore = Rc<RefCell<cordis_core::LruCache<ConnectTargetKey, Arc<TlsInfo>>>>;
 #[cfg(not(feature = "tls"))]
 #[derive(Clone)]
 pub(super) struct TlsInfoStore;
-#[cfg(feature = "tls")]
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConnectTiming {
+  pub(super) tcp: Duration,
+  pub(super) tls: Option<Duration>,
+}
+
+const CONNECT_TIMING_MAX_KEYS: usize = 256;
+const CONNECT_TIMING_MAX_SAMPLES_PER_KEY: usize = 64;
+
+#[derive(Default)]
+pub(super) struct ConnectTimingMap {
+  entries: FastMap<ConnectTargetKey, VecDeque<ConnectTiming>>,
+}
+
+impl ConnectTimingMap {
+  pub(super) fn record(&mut self, key: ConnectTargetKey, sample: ConnectTiming) {
+    if !self.entries.contains_key(&key) && self.entries.len() >= CONNECT_TIMING_MAX_KEYS {
+      self.entries.clear();
+    }
+    let queue = self.entries.entry(key).or_default();
+    if queue.len() >= CONNECT_TIMING_MAX_SAMPLES_PER_KEY {
+      queue.pop_front();
+    }
+    queue.push_back(sample);
+  }
+
+  pub(super) fn take(&mut self, key: &ConnectTargetKey) -> Option<ConnectTiming> {
+    let sample = self.entries.get_mut(key).and_then(VecDeque::pop_front);
+    if self.entries.get(key).is_some_and(VecDeque::is_empty) {
+      self.entries.remove(key);
+    }
+    sample
+  }
+}
+
+pub(super) type ConnectTimingStore = Rc<RefCell<ConnectTimingMap>>;
+
 fn strip_host_port(host: &str) -> &str {
   if let Some(rest) = host.strip_prefix('[') {
     rest.split_once(']').map_or(host, |(ip, _)| ip)
@@ -328,9 +364,30 @@ fn strip_host_port(host: &str) -> &str {
     }
   }
 }
-#[cfg(feature = "tls")]
-pub(super) fn tls_info_key(host: &str, port: u16, addr: Option<SocketAddr>) -> TlsInfoKey {
+
+pub(super) fn connect_target_key(host: &str, port: u16, addr: Option<SocketAddr>) -> ConnectTargetKey {
   (strip_host_port(host).to_ascii_lowercase(), port, addr)
+}
+
+#[derive(Clone)]
+struct TimingConnector<S> {
+  inner: S,
+  timing: Option<ConnectTimingStore>,
+}
+
+impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for TimingConnector<S> {
+  type Res = Io<F>;
+  type Error = NtexError<ConnectError>;
+  async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    let Some(tstore) = &self.timing else {
+      return ctx.call(&self.inner, req).await;
+    };
+    let key = connect_target_key(req.host(), req.port(), req.addrs().next());
+    let tcp_start = Instant::now();
+    let io = ctx.call(&self.inner, req).await?;
+    tstore.borrow_mut().record(key, ConnectTiming { tcp: tcp_start.elapsed(), tls: None });
+    Ok(io)
+  }
 }
 #[cfg(feature = "tls")]
 #[derive(Debug)]
@@ -479,7 +536,8 @@ impl FilterLayer for CaptureTlsFilter {
 struct CaptureTlsConnector<S> {
   inner: S,
   config: Arc<rustls::ClientConfig>,
-  store: TlsInfoStore,
+  store: Option<TlsInfoStore>,
+  timing: Option<ConnectTimingStore>,
 }
 #[cfg(feature = "tls")]
 impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for CaptureTlsConnector<S> {
@@ -487,8 +545,10 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let host = strip_host_port(req.host()).to_owned();
-    let key = tls_info_key(&host, req.port(), req.addrs().next());
+    let key = connect_target_key(&host, req.port(), req.addrs().next());
+    let tcp_start = self.timing.as_ref().map(|_| Instant::now());
     let io = ctx.call(&self.inner, req).await?;
+    let tls_start = tcp_start.map(|_| Instant::now());
     let name = rustls::pki_types::ServerName::try_from(host).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
     let mut session = rustls::ClientConnection::new(Arc::clone(&self.config), name).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
     session.set_buffer_limit(Some(io.cfg().write_size().capacity()));
@@ -514,8 +574,14 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
         Err(err) => return Err(NtexError::from(ConnectError::Io(err))),
       }
     }
-    let info = Arc::new(TlsInfo::from_rustls_client(&io.filter().session.borrow()));
-    self.store.borrow_mut().insert(key, info);
+    if let (Some(tstore), Some(t0), Some(t1)) = (&self.timing, tcp_start, tls_start) {
+      let t2 = Instant::now();
+      tstore.borrow_mut().record(key.clone(), ConnectTiming { tcp: t1.saturating_duration_since(t0), tls: Some(t2.saturating_duration_since(t1)) });
+    }
+    if let Some(store) = &self.store {
+      let info = Arc::new(TlsInfo::from_rustls_client(&io.filter().session.borrow()));
+      store.borrow_mut().insert(key, info);
+    }
     Ok(io)
   }
 }
@@ -543,14 +609,16 @@ pub(super) struct ClientTrailerHooks {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
   conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy, trailers: ClientTrailerHooks, tls_info_store: Option<TlsInfoStore>,
+  timing_store: Option<ConnectTimingStore>,
 ) -> Client {
   #[cfg(not(feature = "tls"))]
   let _ = (tls, with_tls, tls_info_store);
   let ClientTrailerHooks { registry, req_trailers, on_informational: on_info, upgrade_io, capture_trailers } = trailers;
+  let plain_conn = TimingConnector { inner: conn.clone(), timing: timing_store.clone() };
   let b = attach_connector!(
     Client::builder(),
     connector,
-    conn.clone(),
+    plain_conn,
     H2PriorKnowledgeConnector,
     http_version == HttpVersionPolicy::Http2PriorKnowledge,
     connect_timeout_ms,
@@ -563,8 +631,8 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
   #[cfg(feature = "tls")]
   let b = if with_tls {
     let force_h2 = matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge);
-    if let Some(store) = tls_info_store {
-      let base_tls = CaptureTlsConnector { inner: conn, config: Arc::clone(tls), store };
+    if tls_info_store.is_some() || timing_store.is_some() {
+      let base_tls = CaptureTlsConnector { inner: conn, config: Arc::clone(tls), store: tls_info_store, timing: timing_store };
       attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, on_info, upgrade_io, capture_trailers)
     } else {
       let base_tls = TlsConnector::from(Arc::clone(tls)).connector(conn);
